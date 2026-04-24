@@ -1,0 +1,2271 @@
+using Microsoft.Playwright;
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using static System.Windows.Forms.VisualStyles.VisualStyleElement;
+using static TriedRoll.Form1;
+
+namespace TriedRoll
+{
+
+
+    public partial class Form1 : Form
+    {
+        private IPlaywright _playwright;
+        private IBrowserContext _context;
+        private IPage _page;
+        private long _readCount = 0;
+        private bool _isRunning = false; // 自動運転中かどうか
+        private bool _isContinue = false; // 自動運転中かどうか
+        private decimal _minBetAmount = 0.0001m; // 初期値（あとで設定可能にする）
+
+        private double _lastTotalVp = 0;       // 前回のVp
+        private double _currentMomentum = 0;   // 計算された勢い（微分）
+
+        // 各Idxが「最大」を取った回数を記録する履歴（直近10判定分）
+        private Queue<string> _maxEHistory = new Queue<string>();
+        private const int RankingWindowSize = 5;
+
+        decimal oldBalance;
+        decimal currentProfit = 0m;
+
+        private string _activeBestKey = null;
+
+        private Dictionary<string, double> _lastParams;
+
+        bool isWin = false;
+
+        public Form1()
+        {
+            InitializeComponent();
+            SetupDataGridView(); // 起動時に列を作る
+        }
+
+        // DataGridViewの初期設定
+        private void SetupDataGridView()
+        {
+            dgvLogs.ColumnCount = 12;
+            dgvLogs.Columns[0].Name = "No";
+            dgvLogs.Columns[1].Name = "時刻";
+            dgvLogs.Columns[2].Name = "残高";
+            dgvLogs.Columns[3].Name = "モード";
+            dgvLogs.Columns[4].Name = "倍率";
+            dgvLogs.Columns[5].Name = "ターゲット";
+            dgvLogs.Columns[6].Name = "ベット額";
+            dgvLogs.Columns[7].Name = "出目";
+            dgvLogs.Columns[8].Name = "判定";
+            dgvLogs.Columns[9].Name = "2分割";
+            dgvLogs.Columns[10].Name = "3分割";
+            dgvLogs.Columns[11].Name = "5分割";
+        }
+
+        // ログインボタン
+        private async void btnLogin_Click(object sender, EventArgs e)
+        {
+            string selected = cmbSites.Text.Trim();
+            if (string.IsNullOrEmpty(selected))
+            {
+                MessageBox.Show("サイトを選択してください。");
+                return;
+            }
+
+            try
+            {
+                // 1. URLの組み立て
+                // polpick.io を選んだら https://polpick.io/dice.php にする
+                string targetUrl = $"https://{selected}/dice.php";
+
+                if (selected == "usdpick.io")
+                {
+                    targetUrl = $"https://{selected}/games/dice";
+                }
+
+
+
+                // 2. ブラウザ初期化（既存コード）
+                if (_playwright == null)
+                {
+                    _playwright = await Microsoft.Playwright.Playwright.CreateAsync();
+                    var userDataPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "user_data");
+                    _context = await _playwright.Chromium.LaunchPersistentContextAsync(userDataPath, new BrowserTypeLaunchPersistentContextOptions
+                    {
+                        Headless = false,
+                        SlowMo = 50
+                    });
+                    _page = _context.Pages.FirstOrDefault() ?? await _context.NewPageAsync();
+                }
+
+                // 3. 接続
+                await _page.GotoAsync(targetUrl);
+                richTextBox1.AppendText($"🌐 {targetUrl} に接続しました。\n");
+
+                // --- 最小ベット額の決定だけを switch で行う ---
+                _minBetAmount = selected switch
+                {
+                    "polpick.io" => 0.00001m,
+                    "solpick.io" => 0.0000001m,
+                    "dogepick.io" => 0.0001m,
+                    "tronpick.io" => 0.0001m,
+                    "litepick.io" => 0.0000001m,
+                    "usdpick.io" => 0.0005m,
+
+                    _ => 0.0001m  // リストにないサイトのデフォルト
+                };
+
+                // 4. サイトごとのログ読み込みを実行
+                LoadFromCsv();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"接続エラー: {ex.Message}");
+            }
+        }
+        // --- Form1クラスのメンバ変数 ---
+        private BetSetting _currentSetting; // 最新の読み取り設定を保持する変数
+        private long _trialCount = 0;
+        private decimal _highWaterMark = 0; // 最高益（ピーク資産）
+        private bool _isFirstRead = true;     // 初回読み取り判定用
+        private decimal _baseBalance = 0;    // 開始時の資金
+        private decimal _betValue = 0;
+        private decimal _betMulti = 0;
+
+        // 読み取りボタン
+        private async void btnReadSetting_Click(object sender, EventArgs e)
+        {
+            if (_page == null) return;
+            try
+            {
+                // サイトから現在の状態を読み取って、一時変数に保存
+
+                var s = await ReadBetSetting();
+                _currentSetting = s;
+
+                // ReadBetSetting メソッドの中で...
+                var currentBalance = s.Balance;
+                currentProfit = currentBalance - oldBalance;
+                oldBalance = currentBalance;
+
+                // 初回、または現在残高がこれまでの最高益を超えたら更新
+                if (_isFirstRead || currentBalance > _highWaterMark)
+                {
+                    _highWaterMark = currentBalance;
+                    richTextBox1.AppendText($"🚀 最高益（High Water Mark）を更新: {_highWaterMark:F8}\n");
+                }
+
+                // 現在のドローダウンを計算（最高益 - 現在残高）
+                decimal currentDrawdown = _highWaterMark - currentBalance;
+
+                // ★★★ 【重要】ここで表示更新メソッドを呼ぶ！ ★★★
+                UpdateRiskDisplay(s);
+
+                // ログではなく、確認用にRichTextBoxに表示
+                richTextBox1.AppendText($"--- 設定確認 (No.{s.Number}) ---\n");
+                richTextBox1.AppendText($"資金:{s.Balance:F8} / 倍率:{s.Multiplier:F2} / ベット:{s.BetAmount:F8}\n");
+                richTextBox1.AppendText("👉 この設定で良ければ『ROLL』してください。\n");
+            }
+            catch (Exception ex) { richTextBox1.AppendText($"❌ 読み取りエラー: {ex.Message}\n"); }
+
+        }
+
+        // --- 【2】読み取りメソッド本体（これが 'ReadBetSetting' です） ---
+        private async Task<BetSetting> ReadBetSetting()
+        {
+            var s = new BetSetting();
+            // サイトの要素から値を抜き出す
+            s.RawBalance = await _page.Locator(".drop_down_header_text.user_balance").InnerTextAsync();
+            s.RawMultiplier = await _page.Locator("#multiplier").InputValueAsync();
+            s.RawBetAmount = await _page.Locator("#bet_amount").InputValueAsync();
+            s.RawRollTarget = await _page.Locator("#roll_to_win").InputValueAsync();
+
+            // ★ 初回だけベース資金を記録
+            if (_isFirstRead)
+            {
+                _baseBalance = s.Balance;
+                _isFirstRead = false;
+            }
+
+            var modeText = await _page.Locator("#roll_to_win_lb").InnerTextAsync();
+            s.WinMode = modeText.ToLower().Contains("over") ? "Over" : "Under";
+
+            return s;
+        }
+
+        protected override async void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (_context != null) await _context.DisposeAsync();
+            _playwright?.Dispose();
+            base.OnFormClosing(e);
+        }
+
+        // --- データ管理用のクラス (Formの外に置く) ---
+        public class BetSetting
+        {
+            public long Number { get; set; }
+            public DateTime CreatedAt { get; set; } = DateTime.Now;
+            public string RawBalance { get; set; } = "0";
+            public string RawMultiplier { get; set; } = "0";
+            public string RawBetAmount { get; set; } = "0";
+            public string RawRollTarget { get; set; } = "0";
+            public string WinMode { get; set; } = "Over";
+
+            public decimal Balance => Parse(RawBalance);
+            public decimal Multiplier => Parse(RawMultiplier);
+            public decimal BetAmount => Parse(RawBetAmount);
+            public decimal RollTarget => Parse(RawRollTarget);
+
+            private decimal Parse(string val) =>
+                decimal.TryParse(System.Text.RegularExpressions.Regex.Replace(val ?? "0", @"[^0-9.]", ""), out decimal res) ? res : 0;
+
+            // ★ これを追加
+            public decimal RiskRate => Balance > 0 ? (BetAmount / Balance) * 100 : 0;
+
+            // 指定した分割数(div)に対して、現在のターゲットがどこにあるか記号で返す
+            public string GetTargetZone(int div)
+            {
+                if (RollTarget <= 0) return new string('□', div);
+                decimal size = 100m / div;
+                int pos = (int)Math.Floor(RollTarget / size);
+                if (pos >= div) pos = div - 1;
+                var icons = new string[div];
+                for (int i = 0; i < div; i++) icons[i] = (i == pos ? "▲" : "□");
+                return string.Join(" ", icons);
+            }
+        }
+
+        private string _lastSelectedArea = "Over";
+        private long mode = 0;
+ 
+
+
+        // 最小単位：リスク情報
+        public struct RiskInfo
+        {
+            public long Hamari;
+            public decimal Drawdown;
+        }
+
+        // 各ランクの数値保持
+        public struct RankDetail
+        {
+            public decimal Edge;
+            public decimal Risk;
+
+            public RankDetail(decimal val) { Edge = val; Risk = val; }
+
+            public void Update(double newEdge, double newRisk)
+            {
+                if (newEdge != 0) Edge = (Edge * 2m + (decimal)newEdge) / 3m;
+                if (newRisk != 0) Risk = (Risk * 2m + (decimal)newRisk) / 3m;
+            }
+            public override string ToString() => $"{Edge:F3}/{Risk:F3}";
+        }
+
+        // 系統ごとのまとまり（これ一つで「全体」も「Idx11」も「Idx3」も表せる）
+        public class IndexGroup
+        {
+            public RankDetail High = new RankDetail(1m);
+            public RankDetail Mid = new RankDetail(1m);
+            public RankDetail Low = new RankDetail(1m);
+
+            // ★ メソッド名を UpdateFromGroupResult に変更し、引数を GroupResult にする
+            public void UpdateFromGroupResult(GroupResult res)
+            {
+                High.Update(res.HighEdge, res.HighRisk);
+                Mid.Update(res.MidEdge, res.MidRisk);
+                Low.Update(res.LowEdge, res.LowRisk);
+            }
+
+            // もし既存の UpdateAll も使っているなら残しておいてもOKですが、
+            // 今回の構造体を使う流れなら上記だけで済みます。
+
+            public decimal Hamari;
+            public decimal Drawdown;
+        }
+
+        private IndexGroup Overall = new IndexGroup();
+
+        // Idx11系
+        private IndexGroup Idx11 = new IndexGroup();
+
+        // Idx3系
+        private IndexGroup Idx3 = new IndexGroup();
+
+        decimal mindd = 0;
+
+
+
+
+        // クラスのメンバ変数として定義
+        private string _fixedMode = "Under";
+
+        private async void btnAnaly_Click(object sender, EventArgs e)
+        {
+
+
+            decimal realTimeRisk; //リスク指数
+            decimal dynamicMult = 2.0m; //倍率
+
+            // 計算を実行（これにより _currentMomentum が更新される）
+            double vP = CalculateTotalVarianceP();
+            double mom = _currentMomentum;
+            var signal = GetStrongestSignalFromSnapshot(GetCurrentSnapshot());
+            Overall.UpdateFromGroupResult(_currentEdgeResult.Overall);
+            Idx11.UpdateFromGroupResult(_currentEdgeResult.Idx11);
+            Idx3.UpdateFromGroupResult(_currentEdgeResult.Idx3);
+
+            // ログに表示して、出目が出るたびに数値が変化するか確認
+            richTextBox1.SelectionColor = Color.Red;
+            richTextBox1.AppendText($"[MONITOR] Vp: {vP:F6} / Mom: {mom:F6}\n");
+            richTextBox1.AppendText(signal.Category);
+
+            if (_page == null || _currentSetting == null) return;
+
+            var stats = GetCurrentSnapshot();
+            if (stats.Variances.Count == 0) return;
+
+            var sortedVs = stats.Variances.Values.Where(v => v > 0).OrderBy(v => v).ToList();
+            if (sortedVs.Count == 0) return;
+
+            // --- 1. 統計指標 ---
+            decimal dd = _highWaterMark - _currentSetting.Balance;
+
+            // 計算を実行
+            double totalVp = CalculateTotalVarianceP();
+
+            // リッチテキストボックス等にデバッグ表示
+            richTextBox1.AppendText($"🔍 全体分散(VAR.P): {totalVp:F2}\n");
+
+
+
+            // 1. 現在のスナップショットを取得
+            AnalysisSnapshot snap = GetCurrentSnapshot();
+
+            // 2. 今回の結果を「エッジ（期待値）履歴」に記録する (★ここが重要！)
+            // これを呼ばないと dominantPlayer はずっと空のままです
+            RecordTopFiveEdges(snap);
+
+            // 3. 最大・最小の特定
+            SignalInfo maxV, minV, maxE, minE;
+            UpdateExtremeAnalysis(snap, out maxV, out minV, out maxE, out minE);
+
+            // --- 4. 履歴から「常連（ドミナント）」を抽出 ---
+            var edgeRankings = GetFrequencyFromHistory(_maxEHistory);
+            var dominantPlayer = edgeRankings.FirstOrDefault();
+            string HL = "";
+
+            // --- 5. 安全な表示処理 ---
+            // dominantPlayer.Key が null（履歴不足）の場合を考慮して「?」や「??」を使います
+            if (dominantPlayer.Key != null)
+            {
+
+                // 1. 文字列を整理 (Idx11_10_V11 -> Idx11_10)
+                // 最後の "_" より前だけを抜き出す手軽な方法
+
+                // 1. "_" で全部分解する (例: "Idx11", "10", "V11")
+                string[] p = dominantPlayer.Key.Split('_');
+
+                // 2. 最初の2つだけを繋ぎ直す (例: "Idx11_10")
+                // これなら Idx2_0_V11 も Idx11_10_V311 も綺麗に「Idx*_ *」だけ残ります
+                string pureKey = $"{p[0]}_{p[1]}";
+
+                dominantPlayer.Key = pureKey;
+                HL = GetCategoryFromIdx(pureKey);
+
+                if (pureKey == "Idx11_0") HL = "";
+                if (pureKey == "Idx11_10") HL = "";
+
+                // 文字列を整形して表示
+                txtResult.Text = $"{dominantPlayer.Key} (Count: {dominantPlayer.Count})";
+
+                // 前回のOR条件：Idx2_0が常連か、特定の数値条件を満たせば...
+                if (dominantPlayer.Count <= 2)
+                {
+                    HL = "";
+                }
+            }
+            else
+            {
+                txtResult.Text = "分析中...";
+            }
+
+
+            // --- 3. 長中期優先の決定木 ---
+            string selectedArea = "";
+ 
+        
+           // _currentEdgeResult = GetEdgeAnalysis(_lastParams, vP);
+
+
+            // 全体（High系, Mid系, Low系）
+            label_h.Text = Overall.High.ToString();
+            label_m.Text = Overall.Mid.ToString();
+            label_l.Text = Overall.Low.ToString();
+
+            // Idx11系（旧LL, RR）
+            labelL.Text = Idx11.Low.ToString();
+            labelR.Text = Idx11.High.ToString();
+            label_VP.Text = totalVp.ToString("F2");
+
+
+
+            decimal nextBet = _minBetAmount;
+
+            // ログ用の文字列を作成
+
+            // --- 1. 各系統のスコア（シャープレシオ）を算出 ---
+            // 0除算を防ぐため、Riskが0の場合はスコア0にする
+            double scoreOH = Overall.High.Risk > 0 ? (double)(Overall.High.Edge / Overall.High.Risk) : 0;
+            double scoreOL = Overall.Low.Risk > 0 ? (double)(Overall.Low.Edge / Overall.Low.Risk) : 0;
+
+            double score11H = Idx11.High.Risk > 0 ? (double)(Idx11.High.Edge / Idx11.High.Risk) : 0;
+            double score11L = Idx11.Low.Risk > 0 ? (double)(Idx11.Low.Edge / Idx11.Low.Risk) : 0;
+
+            double score3H = Idx3.High.Risk > 0 ? (double)(Idx3.High.Edge / Idx3.High.Risk) : 0;
+            double score3L = Idx3.Low.Risk > 0 ? (double)(Idx3.Low.Edge / Idx3.Low.Risk) : 0;
+
+            // --- 2. 最大のスコアとその名前を見つける ---
+            var scores = new Dictionary<string, double>
+{
+    { "全体High", scoreOH },
+    { "全体Low",  scoreOL },
+    { "Idx11High", score11H },
+    { "Idx11Low",  score11L },
+    { "Idx3High",  score3H },
+    { "Idx3Low",   score3L }
+};
+
+           
+            // スコアが一番高いペアを取得
+            var best = scores.OrderByDescending(x => x.Value).First();
+
+            // --- ベストに選ばれた項目の「リスク値」を特定する ---
+            decimal bestRisk = 0;
+            decimal bestEdge = 0;
+
+            // 1. 勝った時、または初回時だけ「best.Key」を更新する
+            if (isWin || string.IsNullOrEmpty(_activeBestKey) || mode == 3)
+            {
+                _activeBestKey = best.Key;
+            }
+
+
+
+            switch (_activeBestKey)
+            {
+                case "全体High": bestRisk = Overall.High.Risk; bestEdge = Overall.High.Edge; break;
+                case "全体Low": bestRisk = Overall.Low.Risk; bestEdge = Overall.Low.Edge; break;
+                case "Idx11High": bestRisk = Idx11.High.Risk; bestEdge = Idx11.High.Edge; break;
+                case "Idx11Low": bestRisk = Idx11.Low.Risk; bestEdge = Idx11.Low.Edge; break;
+                case "Idx3High": bestRisk = Idx3.High.Risk; bestEdge = Idx3.High.Edge; break;
+                case "Idx3Low": bestRisk = Idx3.Low.Risk; bestEdge = Idx3.Low.Edge; break;
+            }
+
+
+            // --- 2. 条件判定 (例外条件からチェック) ---
+            
+            Decimal EdgeLimit = decimal.Parse(txtEdgeLimit.Text);
+            Decimal RiskLimit = decimal.Parse(txtRiskLimit.Text);
+                
+
+
+
+            // a) すべてのEdgeが0.8以下、またはすべてのRiskが2以上、またはベストスコアが0.9以下
+            bool isAllLowEdge = (Overall.High.Edge <= EdgeLimit && Overall.Low.Edge <= EdgeLimit && Idx11.High.Edge <= EdgeLimit && Idx11.Low.Edge <= EdgeLimit && Idx3.High.Edge <= EdgeLimit && Idx3.Low.Edge <= EdgeLimit);
+            bool isAllHighRisk = (Overall.High.Risk >= RiskLimit && Overall.Low.Risk >= RiskLimit && Idx11.High.Risk >= RiskLimit && Idx11.Low.Risk >= RiskLimit && Idx3.High.Risk >= RiskLimit && Idx3.Low.Risk >= RiskLimit);
+
+            if (best.Value <= 1.0 || isAllLowEdge || isAllHighRisk)
+            {
+                nextBet = _minBetAmount;
+                dynamicMult = 2.0m;
+                mode = 3;
+            }
+            else
+            {
+                // --- 3. ここで「ベスト」の種類に応じて処理を分ける (if-else または switch) ---
+                // 方向性の判定に switch を使うとスッキリします
+                switch (_activeBestKey)
+                {
+                    case "全体High":
+                        nextBet = _currentSetting.Balance * 0.001m + (Overall.Hamari >= 2 * bestRisk ? Overall.Drawdown*0.5m : 0);
+                        nextBet = nextBet * (1 / bestRisk) * Math.Min(_currentSetting.Balance * 0.1m / nextBet, 1);
+                        dynamicMult = Math.Max(2.0m - (Overall.Hamari * 0.02m) - (nextBet / (_currentSetting.Balance * 0.2m)), 1.35m);
+                        selectedArea = "Over";
+
+                        mode = 0;
+                        break;
+                    case "Idx11High":
+                        nextBet = _currentSetting.Balance * 0.0001m + (Idx11.Hamari >= 11*bestRisk ? Idx11.Drawdown*0.15m : 0);
+                        nextBet = nextBet * (1 / bestRisk) * Math.Min(_currentSetting.Balance * 0.1m / nextBet, 1);
+                        dynamicMult = Math.Max(10 - (Idx11.Hamari * 0.3m) - (nextBet /( _currentSetting.Balance * 0.03m)), 3.0m); 
+                        selectedArea = "Over";
+                        
+                        mode = 1;
+                        break;
+                    case "Idx3High":
+                        nextBet = _currentSetting.Balance * 0.001m + (Idx3.Hamari >= 3*bestRisk ? Idx3.Drawdown*0.4m : 0);
+                        nextBet = nextBet * (1 / bestRisk) * Math.Min(_currentSetting.Balance * 0.1m / nextBet, 1);
+                        dynamicMult = Math.Max(3.0m-(Idx3.Hamari * 0.1m) - (nextBet / (_currentSetting.Balance * 0.1m)), 2.0m);
+                        selectedArea = "Over";
+                        
+                        mode = 2;
+                        break;
+
+                    case "全体Low":
+                        nextBet = _currentSetting.Balance * 0.0001m + (Overall.Hamari >= 2*bestRisk ? Overall.Drawdown*0.5m : 0);
+                        nextBet = nextBet * (1 / bestRisk) * Math.Min(_currentSetting.Balance * 0.1m / nextBet, 1);
+                        dynamicMult = Math.Max(2.0m - (Overall.Hamari * 0.02m) - (nextBet / (_currentSetting.Balance * 0.2m)), 1.35m);
+                        selectedArea = "Under";
+
+                        mode = 0;
+                        break;
+                    case "Idx11Low":
+                        nextBet = _currentSetting.Balance * 0.001m + (Idx11.Hamari >= 11*bestRisk ? Idx11.Drawdown*0.15m : 0);
+                        nextBet = nextBet * (1 / bestRisk) * Math.Min(_currentSetting.Balance * 0.1m / nextBet, 1);
+                        dynamicMult =  Math.Max(10 - (Idx11.Hamari * 0.3m) - (nextBet / (_currentSetting.Balance * 0.03m)), 3.0m); 
+                        selectedArea = "Under";
+
+                        mode = 1;
+
+                        break;
+                    case "Idx3Low":
+                        nextBet = _currentSetting.Balance * 0.001m + (Idx3.Hamari >= 3*bestRisk ? Idx3.Drawdown*0.3m : 0);
+                        nextBet = nextBet * (1 / bestRisk) * Math.Min(_currentSetting.Balance * 0.1m / nextBet, 1);
+                        dynamicMult = Math.Max(3.0m- (Idx3.Hamari * 0.1m) - (nextBet / (_currentSetting.Balance * 0.1m)), 2.0m);
+                        selectedArea = "Under";
+                        
+                        mode = 2;
+                        break;
+                }
+            }
+
+            //risk計算
+
+            // --- 1. ドローダウンによる調整 (例: 100円負け越すごとにリスク1.1倍) ---
+            // Drawdownがプラス（負け越し）のときだけ倍率をかける
+            // TryParseの結果が 0 以下であっても、Math.Maxで 0 と比較して大きい方を採用し、最後に 1.0 を足す
+            decimal dddd = (decimal.TryParse(txtDrawdown.Text, out var drawdown) ? Math.Max(0m, drawdown) : 0m) + 1m;
+            decimal ddFactor = Math.Min(1/( dddd / _currentSetting.Balance),3); 
+
+            // --- 2. 倍率による調整 (例: multiplierが100倍ならリスクアップ) ---
+            // multiplierが大きいほど係数を大きくする
+            decimal mulFactor = 1.0m + dynamicMult * 0.1m; // 0.01は調整用
+
+            // --- 3. すべてを合算 ---
+            realTimeRisk = (_currentSetting.Balance > 0)
+                ? (nextBet / _currentSetting.Balance) * (decimal)bestRisk * 100m * ddFactor * mulFactor
+                : 0;
+
+            //方向切り替え
+
+            if (selectedArea != _currentSetting.WinMode) await SetBrowserTarget(selectedArea);
+
+
+            label_VP.Text = totalVp.ToString("F2") + "/" + mode.ToString();
+            //_lastStrategyNote = strategyNote;
+
+            // --- 7. ブラウザ反映 ---
+            //各種リミッター
+
+            if (realTimeRisk > 2.5m && bestRisk > 1.8m) nextBet = _minBetAmount+mindd;
+
+
+            if (nextBet <= _minBetAmount) nextBet = _minBetAmount+mindd;
+
+
+            // 判定
+            if (nextBet > _betLimit)
+            {
+                Console.WriteLine($"ブロック: {nextBet} はリミット({_betLimit})を超えています。");
+                nextBet = _minBetAmount+mindd;
+                return;
+            }
+
+            // 実行処理へ...
+            Console.WriteLine($"{nextBet} を受理しました。");
+
+            await SetBrowserBetAmount(nextBet);
+
+
+
+            await SetBrowserMultiplier(dynamicMult);
+
+
+            _betValue = nextBet;
+            _betMulti = dynamicMult;
+
+
+
+            // テキストの末尾（長さの分だけ後ろ）にカーソルを移動
+            richTextBox1.SelectionStart = richTextBox1.Text.Length;
+
+            // カーソルのある位置までスクロール
+            richTextBox1.ScrollToCaret();
+        }
+        private async void btnRoll_Click(object sender, EventArgs e)
+        {
+            if (_page == null) return;
+
+            try
+            {
+                richTextBox1.AppendText("\n🎲 Roll検証開始...");
+
+                // --- 追加: 値の整合性チェック ---
+                // プログラム側で保持している最新の計算値（変数名などは既存コードに合わせてください）
+                // ここでは例として直近の nextBet と dynamicMult を検証します
+
+                // 1. ブラウザから現在の入力値を取得
+                string browserBetStr = await _page.Locator("#bet_amount").InputValueAsync();
+                string browserMultiStr = await _page.Locator("#multiplier").InputValueAsync();
+
+                // 2. 数値に変換して比較（文字列比較だと "0.001" と "0.0010" で不一致になる可能性があるため）
+                if (decimal.TryParse(browserBetStr, out decimal bBet) &&
+                    decimal.TryParse(browserMultiStr, out decimal bMulti))
+                {
+                    // 許容誤差や、意図した値(nextBetなど)との比較ロジックを入れる
+                    // ここでは「倍率がベット額に入っていないか」の最低限のチェック例
+                    if (Math.Abs(bBet-_betValue) > 0.001m && Math.Abs(bMulti-_betMulti) > 0.001m) // 例えば通常0.1以下のベットのはずが1.0以上なら異常
+                    {
+                        richTextBox1.AppendText("⚠️ 警告: ベット額が異常に高い可能性があります。中断しました。\n");
+                        _isContinue = true; // もし自動運転中なら止める
+                        return;
+                    }
+
+                    // もし「直前にセットした変数」と比較したい場合は以下のようにします
+                    /*
+                    if (Math.Abs(bBet - this.lastPlannedBet) > 0.0000001m) {
+                        richTextBox1.AppendText("❌ ベット額の不一致を検知。再セット中...\n");
+                        await SetBrowserBetAmount(this.lastPlannedBet);
+                        return; // 一旦止めて次回のサイクルに任せるか、再試行する
+                    }
+                    */
+                }
+
+                // --------------------------------
+
+                var rollButton = _page.Locator("#roll_dice");
+
+                // ボタンの状態チェック（無効化されていないか）
+                if (!await rollButton.IsEnabledAsync())
+                {
+                    richTextBox1.AppendText("⏳ ボタンが押せる状態ではありません。");
+                    return;
+                }
+
+                await rollButton.ScrollIntoViewIfNeededAsync();
+
+                // JavaScriptで直接クリック
+                await _page.EvalOnSelectorAsync("#roll_dice", "el => el.click()");
+
+                richTextBox1.AppendText("✅ Roll完了");
+            }
+            catch (Exception ex)
+            {
+                richTextBox1.AppendText($"❌ Roll失敗: {ex.Message}\n");
+            }
+
+            richTextBox1.SelectionStart = richTextBox1.Text.Length;
+            richTextBox1.ScrollToCaret();
+        }
+
+
+        private async void btnResult_Click(object sender, EventArgs e)
+        {
+
+            if (_page == null) return;
+
+            // 前提：btnReadBetSetting を押した際に _currentSetting が保存されていること
+            if (_currentSetting == null)
+            {
+                richTextBox1.AppendText("⚠️ 設定データがありません。先に Read を押してください。\n");
+                return;
+            }
+
+            // --- btnResult_Click 内の修正箇所 ---
+
+
+            try
+            {
+                // クラス "result_maker" の中にある "span" のテキストを取得
+                var resultRaw = await _page.Locator(".result_maker span").InnerTextAsync();
+
+                // 余計な空白を取り除く
+                var resultText = resultRaw.Trim();
+
+                
+
+                if (decimal.TryParse(resultText, out decimal rolledVal))
+                {
+                    // ナンバリングを更新
+                    _trialCount++;
+                    _currentSetting.Number = _trialCount;
+
+
+                    //利益の取得
+                    var profitElement = await _page.QuerySelectorAsync("#win_profit");
+                    string profitText = await profitElement.GetAttributeAsync("value") ?? "0";
+
+
+                    // 2. 結果オブジェクト作成
+                    var res = new BetResult
+                    {
+                        ResultValue = rolledVal,
+
+                        // 勝敗
+                        isWin = (currentProfit > 0),
+
+
+
+                    };
+
+                    // デバッグログ
+                    Console.WriteLine($"DEBUG: isWin = {res.isWin}, Profit = {currentProfit}");
+                    isWin = (currentProfit > 0); // これもデバッグ用にローカル変数にしてみる
+
+
+                    // 結果オブジェクト作成
+                    // 1. クラス名を取得（Playwright等の非同期処理を想定）
+                    var resultElement = await _page.QuerySelectorAsync(".result_maker");
+                    string classAttr = await resultElement.GetAttributeAsync("class") ?? "";
+
+
+
+
+                    //// 2. ハイウォーターマーク更新判定
+                    if (_currentSetting.Balance > _highWaterMark)
+                    {
+                        _highWaterMark = _currentSetting.Balance;
+                        Overall.Drawdown = 0;
+                        Idx11.Drawdown = 0;
+                        Idx3.Drawdown = 0;
+                    }
+
+                    // 3. ★★★ 画面のテキストボックスを更新！ ★★★
+                    UpdateRiskDisplay(_currentSetting);
+
+                    // グリッドに反映
+                    AddLogToGrid(_currentSetting, res);
+
+
+
+                    // 2. decimal型に変換
+                    // --- ロジック計算 (Hamaricnt / Drawdown) ---
+                        if (isWin)
+                    {
+                        if (mode == 0)
+                        {
+                            Overall.Drawdown -= currentProfit;
+                            if (Overall.Drawdown <= 0) { Overall.Hamari = 1; Overall.Drawdown = 0; }
+                        }
+                        else if (mode == 1)
+                        {
+                            Idx11.Drawdown -= currentProfit;
+                            if (Idx11.Drawdown <= 0) { Idx11.Hamari = 1; Idx11.Drawdown = 0; }
+                        }
+                        else if (mode == 2)
+                        {
+                            Idx3.Drawdown -= currentProfit;
+                            if (Idx3.Drawdown <= 0) { Idx3.Hamari = 1; Idx3.Drawdown = 0; }
+                        }
+                        else
+                        {
+                            mindd -= currentProfit;
+                            if (mindd < 0) mindd = 0; // 補助変数もマイナスにならないようケア
+                        }
+
+
+                        decimal defaultVal = 1.0m;
+
+                            Overall.High.Risk = Overall.Low.Risk = defaultVal;
+                            Idx11.High.Risk = Idx11.Low.Risk = defaultVal;
+                            Idx3.High.Risk = Idx3.Low.Risk = defaultVal;
+
+
+
+                        }
+                    else
+                    {
+ 
+
+
+                        // 決定されたモードに加算
+                        switch (mode)
+                        {
+                            case 0: Overall.Hamari++; Overall.Drawdown -= currentProfit; break;
+                            case 1: Idx11.Hamari++; Idx11.Drawdown -= currentProfit; break;
+                            case 2: Idx3.Hamari++; Idx3.Drawdown -= currentProfit; break;
+                                default: mindd -= currentProfit; break;
+
+                        }
+                    }
+
+
+
+                    // DDがマイナスにならないようガード
+                    if (Overall.Drawdown < 0) Overall.Drawdown = 0m;
+                    if (Idx11.Drawdown < 0) Idx11.Drawdown = 0m;
+                    if (Idx3.Drawdown < 0) Idx3.Drawdown = 0m;
+                    if (mindd < 0) mindd = 0m;
+
+
+                    richTextBox1.AppendText($"📊 No.{_trialCount} Roll: {rolledVal} ({(res.isWin ? "WIN" : "LOSS")}) Profit: {currentProfit:F8}\n");
+                }
+            }
+            catch (Exception ex)
+            {
+                richTextBox1.AppendText($"❌ 結果取得エラー: {ex.Message}\n");
+            }
+
+            UpdateDDDisplay();
+            richTextBox1.SelectionStart = richTextBox1.Text.Length;
+            richTextBox1.ScrollToCaret();
+        }
+
+        // --- 【結果】を管理するクラス ---
+        public class BetResult
+        {
+            public decimal ResultValue { get; set; }   // 実際の出目
+            public bool isWin { get; set; }            // 勝敗判定
+
+            // --- 分割ゾーン判定 (プロパティ) ---
+            // ここで 2, 3, 4, 5分割の記号を自動計算します
+            public string Zone2 => GetZoneIcons(ResultValue, 2);
+            public string Zone3 => GetZoneIcons(ResultValue, 3);
+            public string Zone4 => GetZoneIcons(ResultValue, 4);
+            public string Zone5 => GetZoneIcons(ResultValue, 5);
+
+            // 共通の記号生成ロジック
+            private string GetZoneIcons(decimal val, int div)
+            {
+                // 0.00〜99.99 を div分割した時の位置を計算
+                decimal size = 100m / div;
+                int pos = (int)Math.Floor(val / size);
+
+                // 99.99などの端数処理
+                if (pos >= div) pos = div - 1;
+                if (pos < 0) pos = 0;
+
+                var icons = new string[div];
+                for (int i = 0; i < div; i++)
+                {
+                    icons[i] = (i == pos ? "■" : "□");
+                }
+                return string.Join(" ", icons);
+            }
+        }
+
+        private void AddLogToGrid(BetSetting s, BetResult r)
+        {
+            if (dgvLogs.InvokeRequired)
+            {
+                dgvLogs.Invoke(new Action(() => AddLogToGrid(s, r)));
+                return;
+            }
+
+            // 1. 統計履歴の更新
+            List<string> varianceValues = new List<string>();
+            foreach (int div in _splits)
+            {
+                int currentIdx = GetSegmentIndex(r.ResultValue, div);
+                for (int i = 0; i < div; i++)
+                {
+                    string key = $"Idx{div}_{i}";
+                    if (!_areaHistories.ContainsKey(key)) _areaHistories[key] = new List<decimal>();
+                    _areaHistories[key].Add(currentIdx == i ? 1.0m : 0.0m);
+                    if (_areaHistories[key].Count > 400) _areaHistories[key].RemoveAt(0);
+                }
+            }
+
+            // --- AddLogToGrid メソッド内の修正 ---
+            // 3. 解析（判定）用の辞書作成は、これまで通りでOK
+            var currentParams = new Dictionary<string, double>();
+            // 2. CSV保存用の全パラメータデータを準備
+            //List<string> varianceValues = new List<string>();
+
+            // ヘッダーの並びに合わせて、Idxの分割数(div)を定義
+            int[] targetSplits = { 2, 3, 5, 7, 11 };
+
+            foreach (int div in targetSplits)
+            {
+                for (int i = 0; i < div; i++)
+                {
+                    string baseKey = $"Idx{div}_{i}";
+
+                    // 履歴が存在する場合のみ計算、なければ 0.0 を入れる
+                    if (_areaHistories.ContainsKey(baseKey))
+                    {
+                        var history = _areaHistories[baseKey];
+
+                        // V11
+                        double v11 = history.Count >= 11 ? (double)history.Skip(history.Count - 11).Average() : 0;
+                        varianceValues.Add(v11.ToString("F6"));
+                        currentParams.Add($"{baseKey}_V11", v11); // 解析用（数値）★
+
+                        // V53
+                        double v53 = history.Count >= 53 ? (double)history.Skip(history.Count - 53).Average() : 0;
+                        varianceValues.Add(v53.ToString("F6"));
+                        currentParams.Add($"{baseKey}_V53", v53); // 解析用★
+
+                        // V311
+                        double v311 = history.Count >= 311 ? (double)history.Skip(history.Count - 311).Average() : 0;
+                        varianceValues.Add(v311.ToString("F6"));
+                        currentParams.Add($"{baseKey}_V311", v311); // 解析用★
+                    }
+                    else
+                    {
+                        // 履歴がない場合のプレースホルダー
+                        varianceValues.Add("0.000000"); // V11
+                        varianceValues.Add("0.000000"); // V53
+                        varianceValues.Add("0.000000"); // V311
+                    }
+                }
+            }
+
+            // 最後に VP と MOMENTUM を追加
+            double currentVP = CalculateTotalVarianceP();
+            varianceValues.Add(currentVP.ToString("F6"));
+            varianceValues.Add(_currentMomentum.ToString("F6")); // クラス変数に保持されている勢い
+
+            // ★解析用 (数値) も忘れずに追加
+            // VBAのCSVヘッダー名に合わせて "VP" "MOMENTUM" としてバケツに入れる
+            currentParams.Add("VP", currentVP);
+            currentParams.Add("MOMENTUM", _currentMomentum);
+
+            _lastParams = currentParams;
+            // (ここでの currentParams 構築は計算用なので順番不問)
+            // 2. 解析実行と結果の保持
+            if (currentParams.Count > 0)
+            {
+                // AnalyzeCurrentStateを、値を返すように少し修正したものを呼び出す
+                _currentEdgeResult = GetEdgeAnalysis(currentParams, CalculateTotalVarianceP());
+            }
+
+            // 4. CSV保存
+            AppendAdvancedCsv(s, r, varianceValues);
+
+            // 4. DataGridViewへの表示（ここは既存のままでOK）
+            dgvLogs.Rows.Add(
+                s.Number, s.CreatedAt.ToString("HH:mm:ss"), s.Balance.ToString("F8"),
+                s.WinMode, s.Multiplier.ToString("F2"), s.RollTarget.ToString("F2"),
+                s.BetAmount.ToString("F8"), r.ResultValue.ToString("F2"),
+                r.isWin ? "WIN" : "LOSS", r.Zone2, r.Zone3, r.Zone5
+            );
+
+            if (dgvLogs.Rows.Count > 0)
+                dgvLogs.FirstDisplayedScrollingRowIndex = dgvLogs.Rows.Count - 1;
+        }
+        private void SetupColumns()
+        {
+            dgvLogs.Columns.Clear(); // 一旦クリア
+            dgvLogs.ColumnCount = 11;
+            dgvLogs.Columns[0].Name = "No";
+            dgvLogs.Columns[1].Name = "時刻";
+            dgvLogs.Columns[2].Name = "残高";
+            dgvLogs.Columns[3].Name = "倍率";
+            dgvLogs.Columns[4].Name = "ベット額";
+            dgvLogs.Columns[5].Name = "出目";
+            dgvLogs.Columns[6].Name = "判定";
+            dgvLogs.Columns[7].Name = "2分割";
+            dgvLogs.Columns[8].Name = "3分割";
+            dgvLogs.Columns[9].Name = "4分割";
+            dgvLogs.Columns[10].Name = "5分割";
+        }
+
+        // --- 表示更新用のメソッドを作っておくと便利です ---
+        private void UpdateRiskDisplay(BetSetting s)
+        {
+            txtHWM.Text = _highWaterMark.ToString("F8");
+            txtDrawdown.Text = (_highWaterMark - s.Balance).ToString("F8");
+            txtRisk.Text = s.RiskRate.ToString("F2");
+
+            // --- リスク率による状態管理 ---
+            if (s.RiskRate >= 20m)
+            {
+                // ★ 20%で完全停止
+                _isRunning = false;
+                txtRisk.BackColor = Color.Red;
+                richTextBox1.SelectionColor = Color.Red;
+                richTextBox1.AppendText($"\n🚫 強制少額: リスク率が20%に到達しました ({s.RiskRate:F2}%)\n");
+               
+                return;
+            }
+            else if (s.RiskRate >= 10m)
+            {
+                // ★ 10%で警告色（オレンジ）
+                txtRisk.BackColor = Color.Orange;
+                richTextBox1.SelectionColor = Color.Orange;
+                richTextBox1.AppendText($"⚠️ 警告: リスク10%超過。次回のベットを最小に制限します。\n");
+            }
+            else
+            {
+                // 正常時
+                txtRisk.BackColor = SystemColors.Window;
+            }
+
+            // --- 利確・損切り判定（既存のまま） ---
+            decimal takeProfitLimit = decimal.TryParse(txtTakeProfit.Text, out var tp) ? tp : 0;
+            decimal currentProfit = s.Balance - _baseBalance;
+            if (takeProfitLimit > 0 && currentProfit >= takeProfitLimit)
+            {
+                _isRunning = false;
+                richTextBox1.AppendText($"\n✨ 利確達成: +{currentProfit:F8}\n");
+            }
+
+            decimal stopLossLimit = decimal.TryParse(txtStopLoss.Text, out var sl) ? sl : 0;
+            decimal currentDD = _highWaterMark - s.Balance;
+            if (stopLossLimit > 0 && currentDD >= stopLossLimit)
+            {
+                _isRunning = false;
+                richTextBox1.AppendText($"\n🛑 損切り到達: -{currentDD:F8}\n");
+            }
+        }
+        private void SaveToCsv()
+        {
+            try
+            {
+                // 先頭3文字を冠したファイル名を使用
+                string filePath = SelectedLogFileName;
+
+                using (var sw = new StreamWriter(filePath, false, System.Text.Encoding.UTF8))
+                {
+                    var headers = dgvLogs.Columns.Cast<DataGridViewColumn>().Select(c => c.Name);
+                    sw.WriteLine(string.Join(",", headers));
+
+                    foreach (DataGridViewRow row in dgvLogs.Rows)
+                    {
+                        if (row.IsNewRow) continue;
+                        var cells = row.Cells.Cast<DataGridViewCell>().Select(c => c.Value?.ToString() ?? "");
+                        sw.WriteLine(string.Join(",", cells));
+                    }
+                }
+                richTextBox1.AppendText($"💾 ログ保存完了: {filePath}\n");
+            }
+            catch (Exception ex) { richTextBox1.AppendText($"❌ 保存失敗: {ex.Message}\n"); }
+        }
+
+        private void LoadFromCsv()
+        {
+            string filePath = SelectedLogFileName;
+            dgvLogs.Rows.Clear();
+            _trialCount = 0;
+            _areaHistories.Clear();
+            _highWaterMark = 0m; // ★ 読み込み開始前にリセット
+
+            if (!File.Exists(filePath)) return;
+
+            try
+            {
+                using (var sr = new StreamReader(filePath))
+                {
+                    sr.ReadLine(); // ヘッダー
+                    while (!sr.EndOfStream)
+                    {
+                        var line = sr.ReadLine();
+                        if (string.IsNullOrWhiteSpace(line)) continue;
+                        var parts = line.Split(',');
+
+                        if (parts.Length >= 12)
+                        {
+                            dgvLogs.Rows.Add(parts.Take(12).ToArray());
+
+                            // --- 1. 出目の履歴蓄積 (既存処理) ---
+                            if (decimal.TryParse(parts[7], out decimal rolledVal))
+                            {
+                                foreach (int div in _splits)
+                                {
+                                    int currentIdx = GetSegmentIndex(rolledVal, div);
+                                    for (int i = 0; i < div; i++)
+                                    {
+                                        string key = $"Idx{div}_{i}";
+                                        if (!_areaHistories.ContainsKey(key)) _areaHistories[key] = new List<decimal>();
+                                        _areaHistories[key].Add(currentIdx == i ? 1.0m : 0.0m);
+                                        if (_areaHistories[key].Count > 400) _areaHistories[key].RemoveAt(0);
+                                    }
+                                }
+                            }
+
+                            // --- 2. ★ ハイウォーターマークの更新 ---
+                            // CSV内の残高が入っているインデックス（例：8番目など）を指定してください
+                            if (decimal.TryParse(parts[2], out decimal balanceInLog))
+                            {
+                                if (balanceInLog > _highWaterMark)
+                                {
+                                    _highWaterMark = balanceInLog;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 読み込み完了ログ
+                richTextBox1.AppendText($"✅ 履歴読み込み完了。HWMを {_highWaterMark:F8} に設定しました。\n");
+                richTextBox1.SelectionStart = richTextBox1.Text.Length;
+                richTextBox1.ScrollToCaret();
+            }
+            catch (Exception ex) { /* エラー処理 */ }
+        }
+        private void Form1_Load(object sender, EventArgs e)
+        {
+            // ファイルが存在する場合のみ読み込む
+            if (File.Exists("log.csv"))
+            {
+                try
+                {
+                    LoadFromCsv();
+                    richTextBox1.AppendText("📂 起動時に過去のログを自動読み込みしました。\n");
+                }
+                catch (Exception ex)
+                {
+                    richTextBox1.AppendText($"⚠️ 起動時の読み込みに失敗しました: {ex.Message}\n");
+                }
+            }
+        }
+
+        private void btnStop_Click(object sender, EventArgs e)
+        {
+            _isRunning = false;
+            richTextBox1.AppendText("🛑 停止命令を送りました。現在のセットが終わり次第止まります。\n");
+        }
+
+        private async void btnStart_Click(object sender, EventArgs e)
+        {
+
+            // テキストボックスから最新のリミットを取得
+            if (!decimal.TryParse(txtLimit.Text, out decimal currentLimit))
+            {
+                MessageBox.Show("リミット額を正しく入力してください。");
+                return;
+            }
+
+
+
+            if (_isRunning) return; // 二重起動防止
+            _isRunning = true;
+            richTextBox1.AppendText("🚀 自動運転を開始します...\n");
+
+            try
+            {
+                while (_isRunning)
+                {
+                    // ベット戦略の決定
+                    btnAnaly_Click(null, null);
+
+                    // ★重要：analyの中で最小ベットに落とされたり、
+                    // UpdateRiskDisplayで停止フラグが立っていた場合
+                    if (!_isRunning) await SetBrowserBetAmount(_minBetAmount);
+
+                    // Roll実行
+                    btnRoll_Click(null, null);
+
+                    if (_isContinue) { _isContinue = false; continue; } // 判定結果を受けてスキップ
+                    await Task.Delay(3000); // 演出待機
+
+
+                    btnReadSetting_Click(null, null);
+
+                    await Task.Delay(1000);
+
+
+                    // 結果取得（この中で UpdateRiskDisplay が呼ばれ、利確・損切りが判定される）
+                    btnResult_Click(null, null);
+
+                    if (!_isRunning) break; // 判定結果を受けて停止
+
+                    await Task.Delay(1000);
+
+
+                }
+            }
+            catch (Exception ex)
+            {
+                richTextBox1.AppendText($"❌ ループ中にエラー: {ex.Message}\n");
+            }
+            finally
+            {
+                _isRunning = false;
+                richTextBox1.AppendText("🏁 自動運転を終了しました。\n");
+            }
+        }
+
+        // 引数に「設定したい額」を渡すと、ブラウザの値を書き換えるメソッド
+        private async Task SetBrowserBetAmount(decimal amount)
+        {
+            await Task.Delay(1000);
+
+            if (_page == null) return;
+
+            // 小数点第8桁までの文字列を作成（サイトの形式に合わせる）
+            string targetStr = amount.ToString("F8");
+
+            try
+            {
+                for (int i = 1; i <= 3; i++) // 最大3回リトライ
+                {
+                    // 1. 現在の入力値を取得
+                    string currentStr = await _page.Locator("#bet_amount").InputValueAsync();
+
+                    // 2. すでに目標値なら終了
+                    if (decimal.TryParse(currentStr, out decimal currentVal) &&
+                        Math.Round(currentVal, 8) == Math.Round(amount, 8))
+                    {
+                        // 初回で一致していればログは出さず、更新した時だけ出すならここを調整
+                        return;
+                    }
+
+                    // 3. 値が違う場合は入力実行
+                    // FillAsyncの前に一度クリアするか、Focusを入れるとより確実です
+                    await _page.Locator("#bet_amount").FillAsync(targetStr);
+
+                    // 4. 【重要】入力した値が正しく反映されたか「最速」で待機・検証
+                    // サイト側のJSで値が補正される時間を考慮し、Expectで値が一致するまで待つ
+                    try
+                    {
+                        await Microsoft.Playwright.Assertions.Expect(_page.Locator("#bet_amount"))
+                            .ToHaveValueAsync(targetStr, new() { Timeout = 2000 });
+
+                        richTextBox1.AppendText($"⌨️ ベット額を {targetStr} に設定しました。\n");
+                        return; // 成功
+                    }
+                    catch (Exception)
+                    {
+                        richTextBox1.AppendText($"⚠️ ベット額が反映されませんでした ({i}回目)。再試行します...\n");
+                        await Task.Delay(500); // 反映されない場合は少し待つ
+                    }
+                }
+
+                richTextBox1.AppendText($"❌ ベット額の設定に失敗しました: {targetStr}\n");
+            }
+            catch (Exception ex)
+            {
+                richTextBox1.AppendText($"⚠️ ベット額更新エラー: {ex.Message}\n");
+            }
+        }
+        private void btnSetHWM_Click(object sender, EventArgs e)
+        {
+            // txtHWM に入力された文字列を数値に変換
+            if (decimal.TryParse(txtHWM.Text, out decimal newHWM))
+            {
+                // 内部変数を更新
+                _highWaterMark = newHWM;
+
+                // 初回読み取りフラグもオフにしておく（自動更新を有効にするため）
+                _isFirstRead = false;
+
+                richTextBox1.AppendText($"⚙️");
+
+                // 念のため、ドローダウン表示なども再計算して更新
+                if (_currentSetting != null)
+                {
+                    UpdateRiskDisplay(_currentSetting);
+                }
+            }
+            else
+            {
+                MessageBox.Show("有効な数値を入力してください。");
+            }
+        }
+
+        private string SelectedLogFileName
+        {
+            get
+            {
+                string site = cmbSites.Text.Trim();
+                if (string.IsNullOrEmpty(site)) return "default_log.csv";
+
+                // 選択された文字列の先頭3文字を取得（例：polpick.io -> pol）
+                string prefix = site.Length >= 3 ? site.Substring(0, 3) : site;
+                return $"{prefix}_log.csv";
+            }
+        }
+
+        // 出目(roll)から分割位置(0〜count-1)を計算
+        private int GetSegmentIndex(decimal roll, int splitCount)
+        {
+            // 0-99.99 の出目を splitCount 個のエリアに分ける
+            int index = (int)Math.Floor(roll / (100m / splitCount));
+            return Math.Min(index, splitCount - 1); // 100ちょうどの場合のガード
+        }
+
+        // 数値を □ ■ の文字列に変換（表示用）
+        private string ToSquareText(int activeIndex, int splitCount)
+        {
+            var squares = Enumerable.Repeat("□", splitCount).ToArray();
+            if (activeIndex >= 0 && activeIndex < splitCount)
+                squares[activeIndex] = "■";
+            return string.Join(" ", squares);
+        }
+
+        // --- Form1クラスのメンバ変数に追加 ---
+        // Key: "Idx5_0" のような名前, Value: 0か1の履歴
+        private Dictionary<string, List<decimal>> _areaHistories = new Dictionary<string, List<decimal>>();
+        // 解析対象の定義
+        private readonly int[] _splits = { 2, 3, 5, 7, 11 };
+        private readonly int[] _periods = { 11, 53, 311 };
+
+        private decimal CalculateVariance(List<decimal> history, int period, int div, int slot)
+        {
+            // 1. データ不足は 0
+            if (history == null || history.Count < period) return 0m;
+
+            // 2. 理想数列（リファレンス）の生成
+            // 周期 period において各スロットを均等に巡回する数列
+            // 周期 period において、div ごとに 1 が発生する理想数列
+            var idealSeq = Enumerable.Range(0, period)
+                .Select(i => (i % div == 0) ? 1.0 : 0.0)
+                .ToList();
+
+
+            // 3. 理想値 (refVal) の計算
+            // GetRoutineValue は「微分和 * 符号」を算出する共通ルーチン
+            double refVal = Math.Abs(GetRoutineValue(idealSeq, div, slot, period));
+            if (refVal == 0) refVal = 1.0; // ゼロ除算防止
+
+            // 4. 実測値 (rawVal) の計算
+            // history (decimal) を GetRoutineValue 用に double リストへ変換して計算
+            var currentRange = history.Select(d => (double)d).ToList();
+            double rawVal = GetRoutineValue(currentRange, div, slot, period);
+
+            // 5. 正規化された値を decimal でリターン
+            return (decimal)(rawVal / refVal);
+        }
+
+        // 共通計算ルーチン（微分和と符号のロジック）
+        private double GetRoutineValue(List<double> seq, int div, int slot, int period)
+        {
+            var sub = seq.Skip(Math.Max(0, seq.Count - period)).ToList();
+            if (sub.Count < period) return 0;
+
+            double step = 100.0 / div;
+            int tv = 0;
+
+            // 微分和 (遷移回数) のカウント
+            for (int j = 1; j < sub.Count; j++)
+            {
+                if (sub[j - 1] != sub[j]) tv++;
+            }
+
+            // 滞在比率による符号判定
+            int count = sub.Count(val => val == 1.0);
+            double sign = (count >= (double)period / div) ? 1.0 : -1.0;
+
+            return tv * sign;
+        }
+        private void AppendAdvancedCsv(BetSetting s, BetResult r, List<string> varianceData)
+        {
+            // 既存のSelectedLogFileNameを使用し、互換性を維持
+            string filePath = SelectedLogFileName;
+            bool isNew = !File.Exists(filePath);
+
+            try
+            {
+                using (var sw = new StreamWriter(filePath, true, System.Text.Encoding.UTF8))
+                {
+                    // --- 1. ヘッダーの自動生成（新規ファイル時のみ） ---
+                    if (isNew)
+                    {
+                        List<string> headers = new List<string> {
+                    "No", "時刻", "残高", "モード", "倍率", "ターゲット",
+                    "ベット額", "出目", "判定", "2分割", "3分割", "5分割"
+                };
+
+                        // 分散・V値データのヘッダーをループで生成（データ投入時と全く同じ順序）
+                        foreach (int div in _splits)
+                        {
+                            foreach (int p in _periods)
+                            {
+                                for (int i = 0; i < div; i++)
+                                {
+                                    headers.Add($"Idx{div}_{i}_V{p}");
+                                }
+                            }
+                        }
+
+                        // 末尾の追加項目
+                        headers.Add("VP");
+                        headers.Add("MOMENTUM");
+
+                        sw.WriteLine(string.Join(",", headers));
+                    }
+
+                    // --- 2. データ行の構築 ---
+                    List<string> row = new List<string> {
+                s.Number.ToString(),
+                s.CreatedAt.ToString("HH:mm:ss"),
+                s.Balance.ToString("F8"),
+                s.WinMode,
+                s.Multiplier.ToString("F2"),
+                s.RollTarget.ToString("F2"),
+                s.BetAmount.ToString("F8"),
+                r.ResultValue.ToString("F2"),
+                (r.isWin ? "WIN" : "LOSS"),
+                r.Zone2, // 2分割の場所
+                r.Zone3, // 3分割
+                r.Zone5  // 5分割
+            };
+
+                    // 引数で受け取った varianceData (Idx...V... の数値群) を追加
+                    if (varianceData != null && varianceData.Count > 0)
+                    {
+                        row.AddRange(varianceData);
+                    }
+
+                    // 末尾にVPとMomentumを追加
+                    // _lastTotalVp や CalculateTotalVarianceP() など、現在のシステム変数を使用
+                    double currentVP = CalculateTotalVarianceP();
+                    row.Add(currentVP.ToString("F6"));
+                    row.Add(_currentMomentum.ToString("F6"));
+
+                    sw.WriteLine(string.Join(",", row));
+                }
+            }
+            catch (Exception ex)
+            {
+                richTextBox1.AppendText($"❌ CSV保存エラー: {ex.Message}\n");
+            }
+        }
+        // 判定ロジックに渡すためのデータセット
+        public class AnalysisSnapshot
+        {
+            public Dictionary<string, decimal> Variances { get; set; } = new Dictionary<string, decimal>();
+
+            // 第1引数を int (または object) で受け取れるようにし、内部で string に変換する
+            public decimal GetV(int div, int i, int baseIdx)
+            {
+                // 結局、辞書のキーは "Idx11_0" のような文字列なので、ここで組み立てる
+                string key = $"Idx{baseIdx}_{i}";
+                return Variances.TryGetValue(key, out decimal val) ? val : 0m;
+            }
+        }
+
+        // 現在の全エリアの分散を計算してスナップショットを返す
+        private AnalysisSnapshot GetCurrentSnapshot()
+        {
+            var snapshot = new AnalysisSnapshot();
+            foreach (int div in _splits)
+            {
+                foreach (int p in _periods)
+                {
+                    for (int i = 0; i < div; i++)
+                    {
+                        string key = $"Idx{div}_{i}";
+                        // 既存の履歴リストから計算
+                        if (_areaHistories.ContainsKey(key))
+                        {
+                            decimal v = CalculateVariance(_areaHistories[key], p, div, i);
+                            snapshot.Variances[$"{key}_V{p}"] = v;
+                        }
+                    }
+                }
+            }
+            return snapshot;
+        }
+
+        private async Task SetBrowserTarget(string targetMode) // targetModeは "Over" か "Under"
+        {
+            if (_page == null) return;
+
+            // 1. 比較用のターゲットを小文字に統一 (例: "under")
+            string goal = targetMode.ToLower().Trim();
+
+            try
+            {
+                for (int i = 1; i <= 5; i++)
+                {
+                    // 2. 現在のテキストを取得し、小文字化
+                    var rawText = await _page.Locator("#roll_to_win_lb").InnerTextAsync();
+                    string currentTextLower = rawText.ToLower();
+
+                    // 3. 判定：今のテキストに目標の文字が含まれているか？
+                    // 例: "roll under to win" に "under" が含まれていれば OK
+                    if (currentTextLower.Contains(goal))
+                    {
+                        richTextBox1.AppendText($"✅ 完了：現在の表示 [{rawText}] は目標 [{targetMode}] と一致しました。\n");
+                        return;
+                    }
+
+                    // 4. 一致しない場合のみ切り替え
+                    richTextBox1.AppendText($"🔄 不一致のため切り替え：現在[{rawText}] → 目標[{targetMode}] ({i}回目)\n");
+
+                    // クリック実行
+                    await _page.Locator("#roll_to_win_lb").ClickAsync();
+
+                    // 5. 書き換わるまで待機（最長3秒、変わった瞬間に次へ進む）
+                    try
+                    {
+                        await Microsoft.Playwright.Assertions.Expect(_page.Locator("#roll_to_win_lb"))
+                            .ToContainTextAsync(goal, new() { Timeout = 3000, IgnoreCase = true });
+                    }
+                    catch { /* タイムアウトしても次のループで再判定 */ }
+                }
+            }
+            catch (Exception ex)
+            {
+                richTextBox1.AppendText($"⚠️ エラー: {ex.Message}\n");
+            }
+        }
+        private async void button1_Click(object sender, EventArgs e)
+        {
+            if (_page == null) return;
+
+            // テスト用に、今のモードと逆のものを送る（交互に切り替わるかチェック）
+            // 実際にはここは分析ロジックが入ります
+            string testMode = "SwitchTest";
+
+            // 切り替えメソッドを呼ぶ
+            await SetBrowserTarget(testMode);
+
+            richTextBox1.AppendText("🧪 切り替えテスト実行中...\n");
+        }
+
+        // ★ ここを追加！ ★
+        private int _highRiskCount = 0; // リスクが高い状態の連続回数
+        private int _lowRiskCount = 0;  // リスクが低い状態の連続回数
+
+        public async Task SetBrowserMultiplier(decimal mult)
+        {
+
+            await Task.Delay(1000);
+
+            if (_page == null) return;
+
+            string selector = "#multiplier";
+            string targetStr = mult.ToString("F2");
+
+            try
+            {
+                for (int i = 1; i <= 3; i++) // 最大3回リトライ
+                {
+                    // 1. 現在の値をチェック
+                    var currentValText = await _page.Locator(selector).InputValueAsync();
+                    if (decimal.TryParse(currentValText, out decimal currentMult) &&
+                        Math.Round(currentMult, 2) == Math.Round(mult, 2))
+                    {
+                        // すでに目標値なら終了
+                        return;
+                    }
+
+                    // 2. 入力実行
+                    // FillAsyncは内部で全選択・削除・入力を一括で行うので、
+                    // 手動の Ctrl+A や Backspace よりも高速で確実です
+                    await _page.Locator(selector).FillAsync(targetStr);
+
+                    // サイトの仕様でEnterが必要な場合のみ実行
+                    await _page.Keyboard.PressAsync("Enter");
+
+                    // 3. 【重要】反映されたか検証（最大3秒）
+                    try
+                    {
+                        await Microsoft.Playwright.Assertions.Expect(_page.Locator(selector))
+                            .ToHaveValueAsync(targetStr, new() { Timeout = 3000 });
+
+                        richTextBox1.AppendText($"🔄 倍率を {targetStr} に設定しました。\n");
+                        return; // 成功
+                    }
+                    catch (Exception)
+                    {
+                        richTextBox1.AppendText($"⚠️ 倍率が反映されませんでした ({i}回目)。再試行します...\n");
+                        await Task.Delay(500);
+                    }
+                }
+
+                richTextBox1.AppendText($"❌ 倍率の設定に失敗しました: {targetStr}\n");
+            }
+            catch (Exception ex)
+            {
+                richTextBox1.AppendText($"⚠️ 倍率更新エラー: {ex.Message}\n");
+            }
+        }
+        private async void button2_Click(object sender, EventArgs e)
+        {
+            // --- 1. 倍率を決定する (例) ---
+            decimal nextMult = 1.65m;
+
+
+            // --- 2. ここで呼び出す ---
+            await SetBrowserMultiplier(nextMult);
+
+            // --- 3. 完了ログを出して終わり ---
+            richTextBox1.AppendText($"💎 ");
+        }
+
+        private void UpdateDDDisplay()
+        {
+            // メインスレッド（UI）以外から呼ばれても大丈夫なようにInvokeチェック
+            if (this.InvokeRequired)
+            {
+                this.Invoke(new Action(UpdateDDDisplay));
+                return;
+            }
+
+            lblDD0.Text = $"DD0: {Overall.Drawdown:F8}";
+            lblDD1.Text = $"DD1: {Idx11.Drawdown:F8}";
+            lblDD2.Text = $"DD2: {Idx3.Drawdown:F8}";
+
+            // おまけ：DDが出ている時は赤文字にするなどの工夫
+            lblDD0.ForeColor = Overall.Drawdown > 0 ? Color.Red : Color.Black;
+            lblDD1.ForeColor = Idx11.Drawdown > 0 ? Color.Red : Color.Black;
+            lblDD2.ForeColor = Idx3.Drawdown > 0 ? Color.Red : Color.Black;
+        }
+
+        private void btnSetBetSetting_Click(object sender, EventArgs e)
+        {
+
+        }
+
+        /// <summary>
+        /// ログに記録されているすべての統計軸（Idx2～11, V11/53/311）を統合し、
+        /// 母集団全体の分散 (VAR.P) を算出します。
+        /// </summary>
+        public double CalculateTotalVarianceP()
+        {
+            List<decimal> allValues = new List<decimal>();
+            int[] idxTypes = { 2, 3, 5, 7, 11 };
+            int[] periods = { 11, 53, 311 };
+
+            foreach (int div in idxTypes)
+            {
+                for (int i = 0; i < div; i++)
+                {
+                    foreach (int p in periods)
+                    {
+                        string historyKey = $"Idx{div}_{i}";
+                        if (_areaHistories.ContainsKey(historyKey))
+                        {
+                            decimal v = CalculateVariance(_areaHistories[historyKey], p, div, i);
+                            if (v > 0) allValues.Add(v);
+                        }
+                    }
+                }
+            }
+
+            if (allValues.Count < 2) return 0;
+
+            double avg = (double)allValues.Average();
+            double sumOfSquares = allValues.Sum(val => Math.Pow((double)val - avg, 2));
+            double currentVp = sumOfSquares / allValues.Count;
+
+            // --- ここが更新ポイント：差分(Momentum)の算出 ---
+            if (_lastTotalVp > 0)
+            {
+                _currentMomentum = currentVp - _lastTotalVp;
+            }
+            _lastTotalVp = currentVp;
+
+            return currentVp;
+        }
+
+        private decimal _betLimit = 10; // デフォルト値
+        private void txtLimit_TextChanged(object sender, EventArgs e)
+        {
+            // TextBox（txtLimit）の入力をチェック
+            if (decimal.TryParse(txtLimit.Text, out decimal newLimit))
+            {
+                _betLimit = newLimit;
+                // 成功したら色を変えるなどのフィードバック
+                txtLimit.BackColor = Color.White;
+            }
+            else
+            {
+                // 数値として不正な場合は赤くするなど
+                txtLimit.BackColor = Color.MistyRose;
+            }
+
+        }
+
+
+        // CSVから読み取ったデータを格納するクラス
+        public class VmaRecord
+        {
+            public string Name { get; set; }      // A列: パラメータ_VP結合名
+            public string Category { get; set; }  // B列: 系統
+            public int N { get; set; }            // C列: 試行数
+            public double Ratio { get; set; }     // G列: 比率 (Edge)
+        }
+
+        private void btnLoadCsv_Click(object sender, EventArgs e)
+        {
+            OpenFileDialog ofd = new OpenFileDialog
+            {
+                Filter = "CSVファイル(*.csv)|*.csv",
+                Title = "統計CSVを選択してください"
+            };
+
+            if (ofd.ShowDialog() == DialogResult.OK)
+            {
+                try
+                {
+                    // 1. 【辞書構築】解析用データを一括読み込み（ここがメイン）
+                    // LoadStatistics内部で cols[7] や cols[8] を見るように修正済みである前提
+                    LoadStatistics(ofd.FileName);
+
+                    // 2. 表示用の処理（もし必要なら。不要なら削ってもOK）
+                    // List<VmaRecord> records = LoadVmaCsv(ofd.FileName);
+                    // DisplayAverages(records);
+
+                    // 3. 確認ログ
+                    richTextBox1.SelectionColor = Color.Lime; // 成功っぽく緑色に
+                    richTextBox1.AppendText($"\n📊 統計データ構築完了: {_edgeLookup.Count} 件の有効データを登録しました。\n");
+                    richTextBox1.ScrollToCaret();
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show($"CSV読み込み中にエラーが発生しました:\n{ex.Message}", "エラー", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
+        }
+        private List<VmaRecord> LoadVmaCsv(string filePath)
+        {
+            var list = new List<VmaRecord>();
+            // ExcelのCSVはShift-JISの場合が多いためEncodingを指定
+            var reader = new StreamReader(filePath, System.Text.Encoding.GetEncoding("UTF-8"));
+
+            // ヘッダー行を読み飛ばす
+            if (!reader.EndOfStream) reader.ReadLine();
+
+            while (!reader.EndOfStream)
+            {
+                var line = reader.ReadLine();
+                var values = line.Split(',');
+
+                if (values.Length >= 7)
+                {
+                    list.Add(new VmaRecord
+                    {
+                        Name = values[0],
+                        Category = values[1],
+                        N = int.Parse(values[2]),
+                        // パーセント表記(105.2%など)や小数に対応
+                        Ratio = ParsePercentage(values[6])
+                    });
+                }
+            }
+            reader.Close();
+            return list;
+        }
+
+        private double ParsePercentage(string value)
+        {
+            // "%"が含まれている場合は除去して数値化
+            string cleanValue = value.Replace("%", "").Trim();
+            if (double.TryParse(cleanValue, out double result))
+            {
+                return value.Contains("%") ? result / 100.0 : result;
+            }
+            return 0;
+        }
+
+        private void DisplayAverages(List<VmaRecord> records)
+        {
+            // N数が少ないデータ（ノイズ）を除外して集計
+            int minN = 30;
+            var validData = records.Where(r => r.N >= minN).ToList();
+
+            double highAvg = validData
+                .Where(r => r.Category == "High系")
+                .Select(r => r.Ratio)
+                .DefaultIfEmpty(0)
+                .Average();
+
+            double lowAvg = validData
+                .Where(r => r.Category == "Low系")
+                .Select(r => r.Ratio)
+                .DefaultIfEmpty(0)
+                .Average();
+
+            // 結果をテキストボックスやラベルに表示
+            string report = $"--- 分析完了 (N≧{minN} の有効データ数: {validData.Count}) ---\r\n" +
+                           $"High系 平均比率: {highAvg:P2}\r\n" +
+                           $"Low系  平均比率: {lowAvg:P2}\r\n" +
+                           $"優位系統: {(highAvg > lowAvg ? "High系" : "Low系")}";
+
+            // txtResult.Text = report; // txtResultはフォーム上のTextBox
+        }
+
+        // 統計データを保持する辞書 (Key: 結合名, Value: Edge比率)
+        private Dictionary<string, double> _edgeLookup = new Dictionary<string, double>();
+
+        // 系統判定用の辞書 (Key: 結合名, Value: 系統名)
+        private Dictionary<string, string> _categoryLookup = new Dictionary<string, string>();
+
+        // メンバ変数に追加;
+        private Dictionary<string, double> _riskLookup = new Dictionary<string, double>(); // 追加
+
+        public struct GroupResult
+        {
+            public double HighEdge, HighRisk, MidEdge, MidRisk, LowEdge, LowRisk;
+        }
+
+        public struct VmaAnalysisResult
+        {
+            public GroupResult Overall;
+            public GroupResult Idx11;
+            public GroupResult Idx3;
+            public string RecommendedCategory;
+        }
+
+        // 解析結果を保持するための変数
+        private VmaAnalysisResult _currentEdgeResult;
+
+        public VmaAnalysisResult GetEdgeAnalysis(Dictionary<string, double> currentParams, double currentVP)
+        {
+            // --- 集計用変数 (匿名型を使わず、個別に宣言) ---
+            double oHE = 0, oHR = 0, oME = 0, oMR = 0, oLE = 0, oLR = 0;
+            int oHC = 0, oMC = 0, oLC = 0;
+
+            double i11HE = 0, i11HR = 0, i11LE = 0, i11LR = 0;
+            int i11HC = 0, i11LC = 0;
+
+            double i3HE = 0, i3HR = 0, i3LE = 0, i3LR = 0;
+            int i3HC = 0, i3LC = 0;
+
+            const double MOMENTUM_STAY_THRESHOLD = 0.001;
+            string roundedVP = (Math.Truncate(currentVP * 10) / 10).ToString("0.0");
+
+            string mSuffix = Math.Abs(_currentMomentum) <= MOMENTUM_STAY_THRESHOLD ? "_MS" :
+                             (_currentMomentum > 0 ? "_MP" : "_MM");
+
+            foreach (var param in currentParams)
+            {
+                string roundedVal = (Math.Truncate(param.Value * 10) / 10).ToString("0.0");
+                string lookupKey = $"{param.Key}_{roundedVal}_VP_{roundedVP}{mSuffix}";
+
+                if (_edgeLookup.TryGetValue(lookupKey, out double edge))
+                {
+                    double risk = _riskLookup[lookupKey];
+                    string cat = _categoryLookup[lookupKey];
+
+                    // 1. 全体集計
+                    if (cat == "High系") { oHE += edge; oHR += risk; oHC++; }
+                    else if (cat == "Mid系") { oME += edge; oMR += risk; oMC++; }
+                    else if (cat == "Low系") { oLE += edge; oLR += risk; oLC++; }
+
+                    // 2. Idx11系集計 (両端)
+                    if (lookupKey.StartsWith("Idx11_10")) { i11HE += edge; i11HR += risk; i11HC++; }
+                    else if (lookupKey.StartsWith("Idx11_0")) { i11LE += edge; i11LR += risk; i11LC++; }
+
+                    // 3. Idx3系集計 (両端)
+                    if (lookupKey.StartsWith("Idx3_10")) { i3HE += edge; i3HR += risk; i3HC++; }
+                    else if (lookupKey.StartsWith("Idx3_0")) { i3LE += edge; i3LR += risk; i3LC++; }
+                }
+            }
+
+            // --- 結果の構築 (正しいオブジェクト初期化子の書き方) ---
+            var res = new VmaAnalysisResult();
+
+            // 全体平均
+            res.Overall.HighEdge = oHC > 0 ? oHE / oHC : 0;
+            res.Overall.HighRisk = oHC > 0 ? oHR / oHC : 0;
+            res.Overall.MidEdge = oMC > 0 ? oME / oMC : 0;
+            res.Overall.MidRisk = oMC > 0 ? oMR / oMC : 0;
+            res.Overall.LowEdge = oLC > 0 ? oLE / oLC : 0;
+            res.Overall.LowRisk = oLC > 0 ? oLR / oLC : 0;
+
+            // Idx11平均
+            res.Idx11.HighEdge = i11HC > 0 ? i11HE / i11HC : 0;
+            res.Idx11.HighRisk = i11HC > 0 ? i11HR / i11HC : 0;
+            res.Idx11.LowEdge = i11LC > 0 ? i11LE / i11LC : 0;
+            res.Idx11.LowRisk = i11LC > 0 ? i11LR / i11LC : 0;
+
+            // Idx3平均
+            res.Idx3.HighEdge = i3HC > 0 ? i3HE / i3HC : 0;
+            res.Idx3.HighRisk = i3HC > 0 ? i3HR / i3HC : 0;
+            res.Idx3.LowEdge = i3LC > 0 ? i3LE / i3LC : 0;
+            res.Idx3.LowRisk = i3LC > 0 ? i3LR / i3LC : 0;
+
+       
+
+            return res;
+        }        // Form1クラスの中に直接置く
+        public void LoadStatistics(string csvPath)
+        {
+            _edgeLookup.Clear();
+            _riskLookup.Clear();
+            _categoryLookup.Clear();
+
+            if (!File.Exists(csvPath)) return;
+
+            // ファイルを全行読み込み
+            var lines = File.ReadAllLines(csvPath, System.Text.Encoding.UTF8);
+            if (lines.Length <= 1) return;
+
+            // ヘッダー解析（Python側の新しい列名に準拠）
+            var header = lines[0].Split(',');
+            int idxKey = Array.FindIndex(header, s => s.Equals("Key", StringComparison.OrdinalIgnoreCase));
+            int idxRange = Array.FindIndex(header, s => s.Equals("range", StringComparison.OrdinalIgnoreCase));
+            int idxEdge = Array.FindIndex(header, s => s.Equals("edge", StringComparison.OrdinalIgnoreCase));
+            int idxRisk = Array.FindIndex(header, s => s.Equals("risk", StringComparison.OrdinalIgnoreCase));
+            int idxDoCnt = Array.FindIndex(header, s => s.Equals("試行数", StringComparison.OrdinalIgnoreCase));
+
+            // 万が一、日本語ヘッダー（以前の仕様）だった場合のフォールバック
+            if (idxEdge == -1) idxEdge = Array.IndexOf(header, "期待値");
+            if (idxRisk == -1) idxRisk = Array.IndexOf(header, "負け深刻度");
+
+            // 必須列が見つからない場合は中断
+            if (idxKey == -1 || idxEdge == -1 || idxRisk == -1)
+            {
+                MessageBox.Show("CSVのヘッダー形式が正しくありません。 (Key, edge, risk が必要です)");
+                return;
+            }
+
+            int loadCount = 0;
+            foreach (var line in lines.Skip(1))
+            {
+                var cols = line.Split(',');
+                // インデックスの最大値より列数が少ない場合は不正行として飛ばす
+                int maxIdx = Math.Max(idxKey, Math.Max(idxRange, Math.Max(idxEdge, idxRisk)));
+                if (cols.Length <= maxIdx) continue;
+
+                string key = cols[idxKey];
+                string rawRange = idxRange != -1 ? cols[idxRange] : "Mid";
+                string rawEdge = cols[idxEdge];
+                string rawRisk = cols[idxRisk];
+                string DoCntStr = idxDoCnt != -1 ? cols[idxDoCnt] : "0";
+
+                if (!int.TryParse(DoCntStr, out int doCnt) || doCnt < 3)
+                {
+                    // 試行数が3未満のデータはノイズとみなしてスキップ
+                    continue;
+                }
+                // 数値変換（edge と risk を格納）
+                if (double.TryParse(rawEdge, out double edge) && double.TryParse(rawRisk, out double risk))
+                {
+                    _edgeLookup[key] = edge;
+                    _riskLookup[key] = risk;
+
+                    // Category判定
+                    _categoryLookup[key] = rawRange.Contains("High") ? "High系" :
+                                           rawRange.Contains("Low") ? "Low系" : "Mid系";
+                    loadCount++;
+                }
+            }
+
+            MessageBox.Show($">> {loadCount}件の統計データをロードしました。\n(新・多層リスク解析版)");
+        }
+        public (string IdxName, string Category) GetStrongestSignalFromSnapshot(AnalysisSnapshot snapshot)
+        {
+            // C#側の管理変数 splits (2, 3, 5, 7, 11) を想定
+            int[] splits = { 2, 3, 5, 7, 11 };
+
+            string strongestIdxName = "";
+            decimal maxValue = -1m; // 最小値からスタートして最大を探す
+            int strongestDiv = 0;
+            int strongestNum = 0;
+
+            foreach (int div in splits)
+            {
+                for (int i = 0; i < div; i++)
+                {
+                    // 1. Snapshotから指定条件(V11)の生値を取得
+                    // GetV(分割数, インデックス, 期間)
+                    decimal currentVal = snapshot.GetV(div, i, 11);
+
+                    // 2. 単純な最大値を判定（絶対値ではなく数値そのもの）
+                    if (currentVal > maxValue)
+                    {
+                        maxValue = currentVal;
+                        strongestIdxName = $"Idx{div}_{i}";
+                        strongestDiv = div;
+                        strongestNum = i;
+                    }
+                }
+            }
+
+            // もし何も見つからなかった場合
+            if (string.IsNullOrEmpty(strongestIdxName)) return ("None", "None");
+
+            // 3. 判定 (High/Mid/Low) の算出
+            // 01の数列の範囲（0.0～100.0）を分割数とインデックスで計算
+            string category = "Mid";
+            double startVal = (100.0 / strongestDiv) * strongestNum;
+            double endVal = (100.0 / strongestDiv) * (strongestNum + 1);
+
+            if (startVal >= 50.0)
+            {
+                category = "High";
+            }
+            else if (endVal <= 50.0)
+            {
+                category = "Low";
+            }
+            else
+            {
+                // 50をまたぐケース（Idx3_1, Idx5_2 など）はMid
+                category = "Mid";
+            }
+
+            return (strongestIdxName, category);
+        }
+
+        public class SignalInfo
+        {
+            public string Key { get; set; } = "";
+            // Valueは計算値（旧分散など）。decimalで統一。
+            public decimal Value { get; set; }
+            // EdgeとRiskは統計値。doubleで統一。
+            public double Edge { get; set; }
+            public double Risk { get; set; }
+            public string Category { get; set; } = "";
+
+            // リスク判定（1.3以上の深刻度は危険とみなす）
+            public bool IsSafe => Risk < 1.3;
+            // エッジがあり、かつリスクが低いか
+            public bool IsBetable => Edge > 1.0 && IsSafe;
+        }
+
+
+        public void UpdateExtremeAnalysis(AnalysisSnapshot snapshot,
+           out SignalInfo maxV, out SignalInfo minV,
+           out SignalInfo maxE, out SignalInfo minE)
+        {
+            // 確実に更新されるように初期化
+            maxV = new SignalInfo { Value = -999999m };
+            minV = new SignalInfo { Value = 999999m };
+            maxE = new SignalInfo { Edge = -1.0, Risk = 99.9 };
+            minE = new SignalInfo { Edge = 99.9, Risk = 99.9 };
+
+            if (snapshot == null || snapshot.Variances == null) return;
+
+            foreach (var entry in snapshot.Variances)
+            {
+                string idxBaseName = entry.Key;
+                decimal currentValue = entry.Value;
+
+                // 統計ファイル照合用のフルキーを生成 (BuildLookupKeyは既存のものを使用)
+                string lookupKey = BuildLookupKey(idxBaseName, (double)currentValue);
+
+                // 1. このIdxの情報を一つのパッケージにする
+                var info = new SignalInfo
+                {
+                    Key = lookupKey,
+                    Value = currentValue,
+                    Category = GetCategory(idxBaseName) // カテゴリ取得
+                };
+
+                // 2. 統計データ（Edge/Risk）を辞書から紐付け
+                if (_edgeLookup.TryGetValue(lookupKey, out double edge))
+                {
+                    info.Edge = edge;
+                    if (_riskLookup.TryGetValue(lookupKey, out double risk))
+                    {
+                        info.Risk = risk;
+                    }
+
+                    // --- 極値の判定 ---
+
+                    // A. 計算値(Value)ベースの最大・最小
+                    if (info.Value > maxV.Value) maxV = info;
+                    if (info.Value < minV.Value) minV = info;
+
+                    // B. 統計期待値(Edge)ベースの最大・最小
+                    // ★重要：リスクが安全なもの(Risk < 1.3)だけを候補にする
+                    if (info.IsSafe)
+                    {
+                        if (info.Edge > maxE.Edge) maxE = info;
+                        if (info.Edge < minE.Edge) minE = info;
+                    }
+                }
+            }
+        }
+        private void DisplayResults(SignalInfo maxV, SignalInfo minV, SignalInfo maxE, SignalInfo minE)
+        {
+            Console.WriteLine($"【密度最大】: {maxV.Key} ({maxV.Category}) 値:{maxV.Value:F2}");
+            Console.WriteLine($"【密度最小】: {minV.Key} ({minV.Category}) 値:{minV.Value:F2}");
+            Console.WriteLine($"【期待値最大】: {maxE.Key} ({maxE.Category}) Edge:{maxE.Edge:F4}");
+            Console.WriteLine($"【期待値最小】: {minE.Key} ({minE.Category}) Edge:{minE.Edge:F4}");
+        }
+
+        /// <summary>
+        /// インデックス名（例: Idx11_7）から系統（High/Mid/Low）を判定する
+        /// </summary>
+        private string GetCategoryFromIdx(string idxName)
+        {
+            if (string.IsNullOrEmpty(idxName)) return "None";
+
+            try
+            {
+                // "Idx11_7" -> "11_7" -> ["11", "7"] に分解
+                var parts = idxName.Replace("Idx", "").Split('_');
+                if (parts.Length < 2) return "None";
+
+                int div = int.Parse(parts[0]);  // 分割数 (2, 3, 5, 7, 11)
+                int num = int.Parse(parts[1]);  // 0から始まるインデックス
+
+                // エリアの開始値と終了値を計算
+                double startVal = (100.0 / div) * num;
+                double endVal = (100.0 / div) * (num + 1);
+
+                // --- 判定ロジック (Pythonの判定基準と同期) ---
+                if (startVal >= 50.0)
+                {
+                    return "High"; // 範囲の開始が50以上ならHigh
+                }
+                else if (endVal <= 50.0)
+                {
+                    return "Low";  // 範囲の終了が50以下ならLow
+                }
+                else
+                {
+                    return "Mid";  // 50を跨いでいる場合
+                }
+            }
+            catch
+            {
+                return "Error";
+            }
+        }
+
+        /// <summary>
+        /// パラメータ名と現在の状態から、統計データ検索用の完全なKeyを生成する
+        /// </summary>
+        private string BuildLookupKey(string baseParamKey, double val)
+        {
+            // 1. パラメータ値の丸め (0.1刻み、切り捨て)
+            // Pythonの np.fix(v * 10) / 10 と一致させる
+            string vStr = (Math.Floor(val * 10) / 10.0).ToString("F1");
+
+            // 2. 現在の全体VPの丸め
+            // _currentTotalVp はクラス内で計算済みの最新VP変数
+            string vpStr = (Math.Floor((double)CalculateTotalVarianceP() * 10) / 10.0).ToString("F1");
+
+            // 3. モメンタム（勢い）の判定
+            // _currentMomentum はクラス内で保持している現在のMOM値
+            string suffix = "_MS"; // Stable (変化なし)
+            if (Math.Abs((double)_currentMomentum) >= 0.001)
+            {
+                suffix = _currentMomentum > 0 ? "_MP" : "_MM"; // Plus または Minus
+            }
+
+            // 例: "Idx11_7_V11" + "_" + "1.2" + "_VP_" + "1.5" + "_MP"
+            // 結果: "Idx11_7_V11_1.2_VP_1.5_MP"
+            return $"{baseParamKey}_{vStr}_VP_{vpStr}{suffix}";
+        }
+
+
+        private void RecordTopFiveEdges(AnalysisSnapshot snapshot)
+        {
+            // 各Idxに対して計算されたEdge（期待値）を元にソート
+            // _edgeLookup から取得した最新の期待値データを使用
+            var edgeRankings = new List<(string Key, double Edge, double Risk)>();
+
+            foreach (var entry in snapshot.Variances)
+
+            {
+
+                // 1. "_" で全部分解する (例: "Idx11", "10", "V11")
+                string[] p = entry.Key.Split('_');
+
+                // 2. 最初の2つだけを繋ぎ直す (例: "Idx11_10")
+                // これなら Idx2_0_V11 も Idx11_10_V311 も綺麗に「Idx*_ *」だけ残ります
+                string pureKey = $"{p[0]}_{p[1]}";
+
+
+                string idxBase = pureKey;
+                string lookupKey = BuildLookupKey(entry.Key, (double)entry.Value);
+
+                if (_edgeLookup.TryGetValue(lookupKey, out double edge) && _riskLookup.TryGetValue(lookupKey, out double risk))
+                { 
+                        edgeRankings.Add((idxBase, edge, risk));
+                }
+            }
+
+            // 期待値が高い順にトップ5を取得
+            var top5Edges = edgeRankings
+                .OrderByDescending(x => x.Edge)
+                .Take(5)
+                .Select(x => x.Key)
+                .ToList();
+
+            foreach (var key in top5Edges)
+            {
+                _maxEHistory.Enqueue(key); // エッジ専用の履歴キュー（_maxEHistory）に保存
+            }
+
+            // 20回分 × 5枠 = 100件で維持
+            while (_maxEHistory.Count > RankingWindowSize * 5)
+            {
+                _maxEHistory.Dequeue();
+            }
+        }
+
+        /// <summary>
+        /// 履歴（Queue）を集計し、出現回数が多い順に並べて返す
+        /// </summary>
+        private List<(string Key, int Count)> GetFrequencyFromHistory(Queue<string> history)
+        {
+            if (history == null || history.Count == 0)
+            {
+                return new List<(string Key, int Count)>();
+            }
+
+            // LINQを使ってグループ化とカウントを行う
+            return history
+                .GroupBy(x => x)                      // 同じKey（Idx11_0など）でまとめる
+                .Select(g => (Key: g.Key, Count: g.Count())) // Keyと出現回数のペアを作る
+                .OrderByDescending(x => x.Count)      // 出現回数が多い順に並べる
+                .ToList();
+        }
+
+        private void UpdateIdxParameters(Dictionary<string, decimal> currentParams)
+        {
+            List<SignalInfo> currentSignals = new List<SignalInfo>();
+
+            foreach (var entry in currentParams)
+            {
+                string lookupKey = BuildLookupKey(entry.Key, (double)entry.Value);
+
+                var info = new SignalInfo
+                {
+                    Key = lookupKey,
+                    Value = entry.Value,
+                    Category = GetCategory(entry.Key)
+                };
+
+                if (_edgeLookup.TryGetValue(lookupKey, out double edge))
+                {
+                    info.Edge = edge;
+                    if (_riskLookup.TryGetValue(lookupKey, out double risk)) info.Risk = risk;
+
+                    // 安全なものだけをランキング対象にする
+                    if (info.IsSafe)
+                    {
+                        currentSignals.Add(info);
+                    }
+                }
+            }
+
+            // エッジ（期待値）順に並べて履歴に積む
+            var top5 = currentSignals.OrderByDescending(s => s.Edge).Take(5).ToList();
+            foreach (var signal in top5)
+            {
+                _maxEHistory.Enqueue(signal.Key);
+            }
+
+            while (_maxEHistory.Count > RankingWindowSize * 5) _maxEHistory.Dequeue();
+        }
+
+        private string GetCategory(string idxName)
+        {
+            // 統計ロード時に作った _categoryLookup 辞書がある場合はそこから取得
+            if (_categoryLookup != null && _categoryLookup.TryGetValue(idxName, out string category))
+            {
+                return category;
+            }
+
+            // 辞書にない場合、または辞書がない場合は名前から簡易判定（既存ロジックに合わせて調整してください）
+            if (idxName.Contains("11")) return "High";
+            if (idxName.Contains("12")) return "Low";
+
+            return "Mid"; // デフォルト
+        }
+
+        private void btnSetBetSetting_Click_1(object sender, EventArgs e)
+        {
+
+        }
+    }
+}
+
+
