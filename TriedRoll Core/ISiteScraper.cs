@@ -6,6 +6,7 @@ namespace TriedRoll_Core
 {
     public interface ISiteScraper
     {
+        AppData _data { get; set; } // これを追加
         // 読み取り（先ほど追加したもの）
         Task<BetSetting> ReadBetSettingAsync(IPage page);
 
@@ -15,7 +16,7 @@ namespace TriedRoll_Core
         Task<string> GetLastResultAsync(IPage page);
 
         // 安全にロールを実行し、成功したかどうかを返す
-        Task<bool> ExecuteRollAsync(IPage page, decimal expectedBet, decimal expectedMult);
+        Task<bool> ExecuteRollAsync(IPage page);
 
         Task<BetResult> GetLastBetResultAsync(IPage page);
 

@@ -22,9 +22,6 @@ namespace TriedRoll_Core
         public const int RankingWindowSize = 5;
         public const int MaxHistoryCount = 25; // RankingWindowSize * 5
 
-        // パス情報
-        public const string StatisticsFile = "stats.csv";
-        public const string LogDirectory = "Logs";
 
         // UI表示用の定数など
         public const string AppName = "TridRoll Next Generation";
@@ -50,7 +47,16 @@ namespace TriedRoll_Core
         public enum SiteSeries
         {
             PickSeries,   // pol, sol, lite など
-            OtherSeries,  // 今後増える別の仕組み
+            WolfSeries,
+            FreeSeries,
+            OtherSeries,
+        }
+
+        // --- 追加：ゲームの種類 ---
+        public enum GameType
+        {
+            Dice,
+            UltimateDice
         }
 
         // 列名のリスト
@@ -60,26 +66,44 @@ namespace TriedRoll_Core
             "ベット額", "出目", "判定", "2分割", "3分割", "5分割"
         };
 
+
         // サイトごとの設定を保持するクラス
         public class SiteSettings
         {
             public string Domain { get; set; }
             public decimal MinBet { get; set; }
             public SiteSeries Series { get; set; }
+            public List<SiteSeries> SupportedSeries { get; set; } = new();
+        
         }
 
-        // サポートサイトの一覧（ここで一括管理）
         public static readonly SiteSettings[] AvailableSites =
-        {
-            new SiteSettings { Domain = "polpick.io",   MinBet = 0.00001m, Series = SiteSeries.PickSeries },
-            new SiteSettings { Domain = "solpick.io",   MinBet = 0.0000001m, Series = SiteSeries.PickSeries },
-            new SiteSettings { Domain = "dogepick.io",  MinBet = 0.0001m, Series = SiteSeries.PickSeries },
-            new SiteSettings { Domain = "tronpick.io",  MinBet = 0.0001m, Series = SiteSeries.PickSeries },
-            new SiteSettings { Domain = "litepick.io",  MinBet = 0.0000001m, Series = SiteSeries.PickSeries },
-            new SiteSettings { Domain = "usdpick.io",   MinBet = 0.0005m, Series = SiteSeries.PickSeries },
-            new SiteSettings { Domain = "bnbpick.io",   MinBet = 0.000001m, Series = SiteSeries.PickSeries }, // 必要に応じて追加
-            new SiteSettings { Domain = "tonpick.game", MinBet = 0.001m, Series = SiteSeries.PickSeries }    // 必要に応じて追加
-        };
+{
+    // --- PickSeries ---
+    new SiteSettings { Domain = "polpick.io",    MinBet = 0.00001m,     Series = SiteSeries.PickSeries },
+    new SiteSettings { Domain = "solpick.io",    MinBet = 0.0000001m,   Series = SiteSeries.PickSeries },
+    new SiteSettings { Domain = "dogepick.io",   MinBet = 0.0001m,      Series = SiteSeries.PickSeries },
+    new SiteSettings { Domain = "tronpick.io",   MinBet = 0.0001m,      Series = SiteSeries.PickSeries },
+    new SiteSettings { Domain = "litepick.io",   MinBet = 0.0000001m,   Series = SiteSeries.PickSeries },
+    new SiteSettings { Domain = "usdpick.io",    MinBet = 0.0005m,      Series = SiteSeries.FreeSeries },
+    new SiteSettings { Domain = "bnbpick.io",    MinBet = 0.000001m,    Series = SiteSeries.PickSeries },
+    new SiteSettings { Domain = "tonpick.game",  MinBet = 0.001m,       Series = SiteSeries.PickSeries },
+
+    // --- WolfSeries ---
+    new SiteSettings { Domain = "wolfbet.com",   MinBet = 0.00000001m,   Series = SiteSeries.WolfSeries },
+
+    // --- FreeSeries (新規追加分) ---
+    new SiteSettings { Domain = "freebtcco.in",  MinBet = 0.000000005m, Series = SiteSeries.FreeSeries },
+    new SiteSettings { Domain = "freebch.in",    MinBet = 0.0000005m,   Series = SiteSeries.FreeSeries },
+    new SiteSettings { Domain = "freearb.in",    MinBet = 0.0004m,      Series = SiteSeries.FreeSeries },
+    new SiteSettings { Domain = "freexrp.in",    MinBet = 0.0005m,      Series = SiteSeries.FreeSeries },
+    new SiteSettings { Domain = "freesui.in",    MinBet = 0.00005m,     Series = SiteSeries.FreeSeries },
+    new SiteSettings { Domain = "freetron.in",   MinBet = 0.0005m,      Series = SiteSeries.FreeSeries },
+    new SiteSettings { Domain = "freetrump.in",  MinBet = 0.00003m,     Series = SiteSeries.FreeSeries },
+    new SiteSettings { Domain = "freeshib.in",   MinBet = 10.0m,        Series = SiteSeries.FreeSeries },
+    new SiteSettings { Domain = "freebnb.in",    MinBet = 0.0000001m,   Series = SiteSeries.FreeSeries },
+    new SiteSettings { Domain = "freetoncoin.in", MinBet = 0.0001m,      Series = SiteSeries.FreeSeries }
+};
 
     }
 }
