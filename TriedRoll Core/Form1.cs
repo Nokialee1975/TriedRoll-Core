@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Security.Policy;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using static System.Windows.Forms.VisualStyles.VisualStyleElement;
@@ -29,15 +30,23 @@ namespace TriedRoll_Core
 
         private ISiteScraper _scraper;
 
+        // タスクバーを光らせるための宣言
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool FlashWindow(IntPtr hWnd, bool bInvert);
+
+        // 前回の値を保持する変数（メソッドの外に定義）
+        private decimal _lastCheckedBalance = 0;
+        private decimal _lastCheckedResultValue = -1;
 
 
-    public void  CoreEngine(AppData data, SiteSeries series)
+
+        public void CoreEngine(AppData data, SiteSeries series)
         {
             _data = data;
             // シリーズに応じて、使う「操作マニュアル」を切り替える
             _scraper = series switch
             {
-                SiteSeries.PickSeries => new PickSeriesScraper(),
+                SiteSeries.PickSeries => new PickSeriesScraper(_data, _engine),
                 _ => throw new Exception("未対応のシリーズです")
             };
         }
@@ -58,28 +67,34 @@ namespace TriedRoll_Core
         {
             InitializeComponent();
 
-            // --- ここに、全ての「部品」の実体を作るコードをまとめます ---
+            // --- 「部品」の実体を作る順序を正しく ---
             _data = new AppData();
 
-            // _scraper の実体を作る（これで null 解消！）
-            _scraper = new PickSeriesScraper();
+            // ★ 1番目: _engine を先に初期化
+            _engine = new CoreEngine(_data);
+
+            // ★ 2番目: _scraper を初期化（_engine が null でない状態で）
+            _scraper = new PickSeriesScraper(_data, _engine);
 
             _scraper.LogHandler = (message) =>
             {
-                // ここで「スクレイパーからログが来たら、リッチテキストに書く」という約束を交わす
-                this.Invoke(new Action(() => {
+                this.Invoke(new Action(() =>
+                {
                     richTextBox1.AppendText(message);
                 }));
             };
 
-            // 他の部品も new し忘れがないかチェックしてください
-            _engine = new CoreEngine(_data);
-            _strategy = new StrategyEngine(_data);
+            // ★ 3番目: _strategy を初期化
+            _strategy = new StrategyEngine(_data, _engine);
 
-            SetupDataGridView(); // 起動時に列を作る
+            SetupDataGridView();
             SetupComboBox();
-        }
 
+            _data.Overall.Drawdown = 0m;
+            _data.Idx3.Drawdown = 0m;
+            _data.Idx11.Drawdown = 0m;
+
+        }
         private void SetupDataGridView()
         {
             // 列数を配列の数に合わせる
@@ -104,7 +119,12 @@ namespace TriedRoll_Core
             // 抽出したドメイン名の配列をセットする
             cmbSites.Items.AddRange(domainList);
 
-            if (cmbSites.Items.Count > 0) cmbSites.SelectedIndex = 0;
+            if (cmbSites.Items.Count > 0)
+            {
+                cmbSites.SelectedIndex = 0;
+                _data.CurrentSiteName = cmbSites.SelectedItem.ToString();
+            }
+
         }
 
         // ログインボタン
@@ -119,16 +139,48 @@ namespace TriedRoll_Core
 
             try
             {
-                // 1. URLの組み立て
-                // polpick.io を選んだら https://polpick.io/dice.php にする
-                string targetUrl = $"https://{selected}/dice.php";
+                // 1. URLの組み立て (変数の宣言を if の外に出す)
+                string targetUrl = "";
 
-                if (selected == "usdpick.io")
+                switch (_data.CurrentSeries)
                 {
-                    targetUrl = $"https://{selected}/games/dice";
+                    case SiteSeries.PickSeries:
+
+
+                        if (_data.CurrentGame == AppGlobal.GameType.UltimateDice)
+                        {
+                            // UltimateDiceの場合
+                            targetUrl = $"https://{selected}/ultimate.php";
+                        }
+                        else
+                        {
+                            // 通常Diceの場合
+                            targetUrl = $"https://{selected}/dice.php"; // "/" が抜けていたので追加
+                        }
+
+                        break;
+
+                    case SiteSeries.WolfSeries:
+
+                        targetUrl = $"https://{selected}/casino/dice";
+                        break;
+
+
+                    case SiteSeries.FreeSeries:
+
+                        if (_data.CurrentGame == AppGlobal.GameType.UltimateDice)
+                        {
+                            // UltimateDiceの場合
+                            targetUrl = $"https://{selected}/games/ultimate_dice";
+                        }
+                        else
+                        {
+                            // 通常Diceの場合
+                            targetUrl = $"https://{selected}/games/dice";
+                        }
+                        break;
+
                 }
-
-
 
                 // 2. ブラウザ初期化（既存コード）
                 if (_playwright == null)
@@ -144,11 +196,14 @@ namespace TriedRoll_Core
                 }
 
                 // 3. 接続
+                // これで targetUrl がエラーなく参照できます
                 await _page.GotoAsync(targetUrl);
                 richTextBox1.AppendText($"🌐 {targetUrl} に接続しました。\n");
 
+                //await _page.PauseAsync(); // ここでインスペクターが起動し、一時停止する
 
                 // 4. サイトごとのログ読み込みを実行
+                // これも SelectedLogFileName が自動で切り替わっているので安心です
                 LoadFromCsv();
             }
             catch (Exception ex)
@@ -209,16 +264,19 @@ namespace TriedRoll_Core
         }
         private void LoadFromCsv()
         {
-            string filePath = _data.SelectedLogFileName;
+            string filePath = "C:\\TriedRoll_log\\" + _data.SelectedLogFileName;
             dgvLogs.Rows.Clear();
             _data.TrialCount = 0;
             _data.AreaHistories.Clear();
             _data.HighWaterMark = 0m; // ★ 読み込み開始前にリセット
 
+
             if (!File.Exists(filePath)) return;
 
             try
             {
+                TriedRoll_Core.CoreEngine.CleanAndReorderLog(filePath); // ★ ここでファイルの整形と再保存を行う
+
                 using (var sr = new StreamReader(filePath))
                 {
                     sr.ReadLine(); // ヘッダー
@@ -231,6 +289,9 @@ namespace TriedRoll_Core
                         if (parts.Length >= 12)
                         {
                             dgvLogs.Rows.Add(parts.Take(12).ToArray());
+
+                            // ★ ここでトライアルカウントを増やす
+                            _data.TrialCount++;
 
                             // --- 1. 出目の履歴蓄積 (既存処理) ---
                             if (decimal.TryParse(parts[7], out decimal rolledVal))
@@ -248,15 +309,7 @@ namespace TriedRoll_Core
                                 }
                             }
 
-                            // --- 2. ★ ハイウォーターマークの更新 ---
-                            // CSV内の残高が入っているインデックス（例：8番目など）を指定してください
-                            if (decimal.TryParse(parts[2], out decimal balanceInLog))
-                            {
-                                if (balanceInLog > _data.HighWaterMark)
-                                {
-                                    _data.HighWaterMark = balanceInLog;
-                                }
-                            }
+
                         }
                     }
                 }
@@ -276,7 +329,7 @@ namespace TriedRoll_Core
             richTextBox1.AppendText("🛑 停止命令を送りました。現在のセットが終わり次第止まります。\n");
         }
 
-  
+
         private void btnSetHWM_Click(object sender, EventArgs e)
         {
             // txtHWM に入力された文字列を数値に変換
@@ -296,8 +349,6 @@ namespace TriedRoll_Core
                 MessageBox.Show("有効な数値を入力してください。");
             }
         }
-
-
 
 
         private void UpdateDDDisplay()
@@ -351,7 +402,7 @@ namespace TriedRoll_Core
                 }
             }
         }
-  
+
 
         public void LoadStatistics(string csvPath)
         {
@@ -372,6 +423,9 @@ namespace TriedRoll_Core
             int idxEdge = Array.FindIndex(header, s => s.Equals("edge", StringComparison.OrdinalIgnoreCase));
             int idxRisk = Array.FindIndex(header, s => s.Equals("risk", StringComparison.OrdinalIgnoreCase));
             int idxDoCnt = Array.FindIndex(header, s => s.Equals("試行数", StringComparison.OrdinalIgnoreCase));
+            int idxMaxL1 = Array.FindIndex(header, s => s.Equals("MaxL1", StringComparison.OrdinalIgnoreCase));
+            int idxMaxL2 = Array.FindIndex(header, s => s.Equals("MaxL2", StringComparison.OrdinalIgnoreCase));
+            int idxMaxL3 = Array.FindIndex(header, s => s.Equals("MaxL3", StringComparison.OrdinalIgnoreCase));
 
             // 万が一、日本語ヘッダー（以前の仕様）だった場合のフォールバック
             if (idxEdge == -1) idxEdge = Array.IndexOf(header, "期待値");
@@ -397,14 +451,15 @@ namespace TriedRoll_Core
                 string rawEdge = cols[idxEdge];
                 string rawRisk = cols[idxRisk];
                 string DoCntStr = idxDoCnt != -1 ? cols[idxDoCnt] : "0";
+                string MaxL3Str = idxMaxL3 != -1 ? cols[idxMaxL3] : "0";
 
-                if (!int.TryParse(DoCntStr, out int doCnt) || doCnt < 3)
+                if (!int.TryParse(DoCntStr, out int doCnt) || doCnt < 30)
                 {
-                    // 試行数が3未満のデータはノイズとみなしてスキップ
+                    // 試行数が30未満のデータはノイズとみなしてスキップ
                     continue;
                 }
                 // 数値変換（edge と risk を格納）
-                if (double.TryParse(rawEdge, out double edge) && double.TryParse(rawRisk, out double risk))
+                if (decimal.TryParse(rawEdge, out decimal edge) && decimal.TryParse(rawRisk, out decimal risk) && int.TryParse(MaxL3Str, out int MaxL3))
                 {
                     _data.EdgeLookup[key] = edge;
                     _data.RiskLookup[key] = risk;
@@ -412,13 +467,14 @@ namespace TriedRoll_Core
                     // Category判定
                     _data.CategoryLookup[key] = rawRange.Contains("High") ? "High系" :
                                                rawRange.Contains("Low") ? "Low系" : "Mid系";
+                    _data.MaxL3Lookup[key] = MaxL3; // 追加：MaxL3も保存
                     loadCount++;
                 }
             }
 
             MessageBox.Show($">> {loadCount}件の統計データをロードしました。\n(新・多層リスク解析版)");
         }
- 
+
 
         private async void btnStart_Click(object sender, EventArgs e)
         {
@@ -428,6 +484,7 @@ namespace TriedRoll_Core
                 _data.IsRunning = true;
                 btnStart.Text = "STOP";
                 btnStart.BackColor = Color.IndianRed;
+                _isFirstRun = true;
                 richTextBox1.AppendText("🚀 自動運転を開始します...\n");
 
                 while (_data.IsContinue)
@@ -446,45 +503,69 @@ namespace TriedRoll_Core
             }
         }
 
+        // Form1.cs 内
+        private void UpdateRankingDisplay()
+
+        {
+            // CoreEngineからランキング文字列を取得
+            string rankingText = _engine.GetRankingText();
+
+            // UIスレッドで安全に更新
+            if (txtResult.InvokeRequired)
+            {
+                txtResult.Invoke(new Action(() => txtResult.Text = rankingText));
+            }
+            else
+            {
+                txtResult.Text = rankingText;
+            }
+        }
+
         private void DisplayLabel()
-        {             // 全体（High系, Mid系, Low系）
+        {
+            if (this.InvokeRequired)
+            {
+                this.Invoke(new Action(DisplayLabel));
+                return;
+            }
+
+
             label_h.Text = _data.Overall.High.ToString();
             label_m.Text = _data.Overall.Mid.ToString();
             label_l.Text = _data.Overall.Low.ToString();
 
-            // Idx11系（旧LL, RR）
             labelL.Text = _data.Idx11.Low.ToString();
             labelR.Text = _data.Idx11.High.ToString();
-            label_VP.Text = _data.LastTotalVp.ToString("F2");
-
-            label_VP.Text = _data.LastTotalVp.ToString("F2") + "/" + _data.Mode.ToString();
-
-
+            label_VP.Text = _data.CurrentTotalVp.ToString("F2") + "/" + _data.Mode.ToString();
+            lblMOM .Text = _data.CurrentMomentum.ToString("F4")+"/"+_data.CurrentMomentumSuffix + "/" + _data.Mode1count + "/" + _data.Mode2count;
+            lblScore.Text = _data.BestCellScore.ToString("F2") + "/" + _data.BestCellScoreBefore.ToString("F2");
         }
-
         private void UpdateRiskDisplay(BetSetting s)
         {
             txtHWM.Text = _data.HighWaterMark.ToString("F8");
-            txtDrawdown.Text = (_data.HighWaterMark - s.Balance).ToString("F8");
-            txtRisk.Text = s.RiskRate.ToString("F2");
+            txtDrawdown.Text = (_data.CurrentDrawdown).ToString("F8");
+            txtRisk.Text = _data.RiskRate.ToString("F2") + "%";
 
             // --- リスク率による状態管理 ---
-            if (s.RiskRate >= 20m)
+            if (_data.RiskRate >= 20m)
             {
                 // ★ 20%で完全停止
                 _data.IsRunning = false;
                 txtRisk.BackColor = Color.Red;
                 richTextBox1.SelectionColor = Color.Red;
-                richTextBox1.AppendText($"\n🚫 強制少額: リスク率が20%に到達しました ({s.RiskRate:F2}%)\n");
+                richTextBox1.AppendText($"\n🚫 強制少額: リスク率が20%に到達しました ({_data.RiskRate:F2}%)\n");
+                Console.Beep(800, 500);
+                FlashWindow(this.Handle, true);
 
                 return;
             }
-            else if (s.RiskRate >= 10m)
+            else if (_data.RiskRate >= 10m)
             {
                 // ★ 10%で警告色（オレンジ）
                 txtRisk.BackColor = Color.Orange;
                 richTextBox1.SelectionColor = Color.Orange;
                 richTextBox1.AppendText($"⚠️ 警告: リスク10%超過。次回のベットを最小に制限します。\n");
+
             }
             else
             {
@@ -494,106 +575,182 @@ namespace TriedRoll_Core
 
             // --- 利確・損切り判定（既存のまま） ---
             decimal takeProfitLimit = decimal.TryParse(txtTakeProfit.Text, out var tp) ? tp : 0;
-            decimal currentProfit = s.Balance - _data.StartBalance;
+            decimal currentProfit = _data.Balance;
             if (takeProfitLimit > 0 && currentProfit >= takeProfitLimit)
             {
                 _data.IsRunning = false;
                 richTextBox1.AppendText($"\n✨ 利確達成: +{currentProfit:F8}\n");
+                Console.Beep(800, 500);
+                FlashWindow(this.Handle, true);
             }
 
             decimal stopLossLimit = decimal.TryParse(txtStopLoss.Text, out var sl) ? sl : 0;
-            decimal currentDD = _data.HighWaterMark - s.Balance;
+            decimal currentDD = _data.HighWaterMark - _data.Balance;
             if (stopLossLimit > 0 && currentDD >= stopLossLimit)
             {
                 _data.IsRunning = false;
                 richTextBox1.AppendText($"\n🛑 損切り到達: -{currentDD:F8}\n");
+                Console.Beep(800, 500);
+                FlashWindow(this.Handle, true);
             }
         }
 
+        private bool _isFirstRun = true; // 初回判定フラグ
 
         private async Task RunAutoCycle()
         {
-            if (!_data.IsContinue || _page == null) return;
+            if (!_data.IsRunning || _page == null) return;
 
             try
             {
-                // 1. 戦前残高の保持と戦略決定
+                // 1. 【戦前準備】現在の残高などを取得
                 var beforeSetting = await _scraper.ReadBetSettingAsync(_page);
                 decimal balanceBefore = beforeSetting.Balance;
+                _lastCheckedBalance = balanceBefore;
+
+                // 暴発防止の最小ベットセット
+                await _scraper.SetBrowserBetAmount(_page, _data.MinBetAmount);
 
                 decimal.TryParse(txtEdgeLimit.Text, out decimal edgeLimit);
                 decimal.TryParse(txtRiskLimit.Text, out decimal riskLimit);
-                var decision = _strategy.Analyze(edgeLimit, riskLimit);
 
-                // 2. ブラウザ操作
-                await _scraper.SetBrowserBetAmount(_page, decision.bet);
-                await _scraper.SetBrowserMultiplier(_page, decision.mult);
-                await _scraper.SetBrowserTarget(_page, decision.area);
+                // 2. 【戦略決定】初回でなければ前回の解析に基づきベット
+                if (!_isFirstRun)
+                {
+                    var decision = _strategy.Analyze(edgeLimit, riskLimit);
+                    await _scraper.SetBrowserBetAmount(_page, decision.bet);
+                    await _scraper.SetBrowserMultiplier(_page, decision.mult);
+                    _data.BetValue = decision.bet;
+                    await _scraper.SetBrowserTarget(_page, decision.area);
+                }
+                _isFirstRun = false;
 
-                // 実行時の設定を保持
-                beforeSetting.RawBetAmount = decision.bet.ToString();
-                beforeSetting.RawMultiplier = decision.mult.ToString();
-                beforeSetting.WinMode = decision.area;
+                // 3. 【実行】Rollボタン押し
+                await _scraper.ExecuteRollAsync(_page);
 
-                await _page.EvalOnSelectorAsync("#roll_dice", "el => el.click()");
+                // 4. 【超速ポーリング】データ更新を最優先で監視
+                BetResult result = null;
+                BetSetting afterSetting = null;
+                var startTime = DateTime.Now;
 
-                // 3. 演出待ち
-                await Task.Delay(4000);
+                while (true)
+                {
+                    afterSetting = await _scraper.ReadBetSettingAsync(_page);
+                    result = await _scraper.GetLastBetResultAsync(_page);
 
-                // 4. 結果の読み取り
-                var afterSetting = await _scraper.ReadBetSettingAsync(_page);
-                var result = await _scraper.GetLastBetResultAsync(_page);
+                    // 前回の値と比較して更新を検知
+                    if ( afterSetting.Balance != _lastCheckedBalance)
+                    {
+                        result.isWin = (afterSetting.Balance > _lastCheckedBalance);
+                        result.Profit = afterSetting.Balance - _lastCheckedBalance;
+                        _data.CurrentProfit = result.Profit;
+                        _lastCheckedResultValue = result.ResultValue;
+                        _lastCheckedBalance = afterSetting.Balance;
+                        break; // 更新された！
+                    }
 
-                // 勝敗判定
-                result.isWin = (afterSetting.Balance > balanceBefore);
-                _data.isWin = result.isWin; // AppData側にも反映
-                _data.Balance = afterSetting.Balance; // 最新残高を同期
+                    // タイムアウト判定
+                    if ((DateTime.Now - startTime).TotalMinutes >= 3) break;
 
-                // --- データの確定と統計更新 ---
-                // ここで UpdateStatistics は ProcessStatistics 内部で呼ばれるため、単独で呼ぶ必要はない
-                // signalsリストが必要な場合はここで渡す（なければ null または空リスト）
-                var currentSignals = new List<string>(); // 必要なら抽出ロジックを入れる
+                    // 待機を500msに短縮（リアルタイム性アップ）
+                    await Task.Delay(500);
+                    if (!_data.IsRunning) return;
+                }
+
+                // 5. 【即時反映】計算より先にUIを更新
+
+                result.BalanceAfter = afterSetting.Balance;
+
+                _data.isWin = result.isWin;
+                _data.Balance = afterSetting.Balance;
+                _data.CurrentDrawdown = Math.Max(0, _data.HighWaterMark - afterSetting.Balance);
+                
+
+
+
+                // UIへの反映を最優先で実行
+                this.Invoke(new Action(() => {
+                    AddLogToGrid(afterSetting, result);
+                    UpdateDDDisplay();
+                    UpdateRiskDisplay(afterSetting);
+                    DisplayLabel();
+                }));
+
+                // 6. 【後置処理】重い解析などは表示の後に回す
+                var currentSignals = new List<string>();
                 _engine.ProcessStatistics(beforeSetting, result, currentSignals);
-
-                // --- 次のターンのための解析準備 ---
-
-                // 1. 出目履歴を更新（VMA計算の土台）
                 _engine.UpdateAreaHistories(result.ResultValue);
 
-                // 2. 「今回」の全体分散（VP）を算出
-                // これが Python コードの df['VP']（最新行）に相当します
-                decimal currentTotalVp = _engine.CalculateTotalVarianceP(result.ResultValue);
-
-                // 3. モメンタムの計算
-                // 「前回のVP（_data.LastTotalVp）」と「今回のVP」の差分を算出
-                // 内部で _data.CurrentMomentum が更新され、判定閾値 0.001 が適用されます
-                _engine.CalculateMomentum(currentTotalVp);
-
-                // 4. パラメータ生成（今の出目に基づいたインデックスを取得）
                 var vmaParams = _engine.GenerateVmaParams(result.ResultValue);
 
-                // 5. 解析実行
-                // キー生成には「今回」のVP値（currentTotalVp）を使用します
-                var analysis = _engine.GetEdgeAnalysis(currentTotalVp, result.ResultValue);
 
-                // 6. データの保存
-                _data.LastTotalVp = currentTotalVp; // 今回の値を「次回にとっての前回値」として保存
+                
+                var analysis = _engine.GetEdgeAnalysis(result.ResultValue);
+
+       
                 _data.CurrentEdgeResult = analysis;
 
-                // --- 画面表示 ---
-                AddLogToGrid(beforeSetting, result);
-                UpdateDDDisplay();
-                UpdateRiskDisplay(beforeSetting);
-                DisplayLabel();
+                UpdateRankingDisplay();
 
-                richTextBox1.SelectionStart = richTextBox1.Text.Length;
-                richTextBox1.ScrollToCaret();
+                // ログの末尾へスクロール
+                this.Invoke(new Action(() => {
+                    richTextBox1.SelectionStart = richTextBox1.Text.Length;
+                    richTextBox1.ScrollToCaret();
+                }));
             }
             catch (Exception ex)
             {
-                richTextBox1.AppendText($"❌ エラー: {ex.Message}\n");
+                richTextBox1.Invoke(new Action(() =>
+                    richTextBox1.AppendText($"❌ エラー: {ex.Message}\n")));
                 _data.IsContinue = false;
             }
+        }
+
+        private void UpdateScraperByUI(object sender, EventArgs e)
+        {
+            // 1. 選択されているサイト情報の取得（ここを一箇所に絞る）
+            var selectedIndex = cmbSites.SelectedIndex;
+            if (selectedIndex < 0) return; // 未選択時は何もしない
+
+            var siteInfo = AvailableSites[selectedIndex];
+
+            // 2. プロパティ類の一括上書き（ここが「真」となる）
+            _data.CurrentSiteSettings = siteInfo;
+            _data.CurrentSiteName = cmbSites.Text;
+            _data.CurrentSeries = siteInfo.Series;
+            _data.MinBetAmount = siteInfo.MinBet;
+
+            // ゲームタイプの決定（ラジオボタンから）
+            _data.CurrentGame = rbUltimate.Checked
+                ? AppGlobal.GameType.UltimateDice
+                : AppGlobal.GameType.Dice;
+
+            // 3. スクレイパーの生成（タプルを使った共通化スイッチ）
+            _scraper = (_data.CurrentSeries, _data.CurrentGame) switch
+            {
+                (SiteSeries.PickSeries, AppGlobal.GameType.UltimateDice) => new PickUltimateSeriesScraper(_data, _engine),
+                (SiteSeries.PickSeries, AppGlobal.GameType.Dice) => new PickSeriesScraper(_data, _engine),
+
+                (SiteSeries.WolfSeries, AppGlobal.GameType.UltimateDice) => new WolfUltimateSeriesScraper(_data, _engine),
+                (SiteSeries.WolfSeries, AppGlobal.GameType.Dice) => new WolfSeriesScraper(_data, _engine),
+
+                (SiteSeries.FreeSeries, AppGlobal.GameType.UltimateDice) => new FreeUltimateSeriesScraper(_data, _engine),
+                (SiteSeries.FreeSeries, AppGlobal.GameType.Dice) => new FreeSeriesScraper(_data, _engine),
+
+
+                _ => throw new Exception($"未対応の組み合わせです: {_data.CurrentSeries} / {_data.CurrentGame}")
+            };
+
+            System.Diagnostics.Debug.WriteLine($"[Updated] Site: {_data.CurrentSiteName}, Series: {_data.CurrentSeries}, Game: {_data.CurrentGame}");
+        }
+
+        private async void button1_Click(object sender, EventArgs e)
+        {
+            // 下限の入力ボックスに値を入れる
+            await _page.Locator("input#dice-value").Nth(0).FillAsync("15");
+
+            // 上限の入力ボックスに値を入れる
+            await _page.Locator("input#dice-value").Nth(1).FillAsync("85");
         }
     }
 
@@ -603,3 +760,4 @@ namespace TriedRoll_Core
 }
 
 
+;

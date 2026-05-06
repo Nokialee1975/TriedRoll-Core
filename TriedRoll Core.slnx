@@ -1,3 +1,8 @@
 <Solution>
+  <Folder Name="/ソリューション項目/">
+    <File Path="DiceStrategies.cs" />
+    <File Path="IStrategy.cs" />
+    <File Path="StrategyEngine.cs" />
+  </Folder>
   <Project Path="TriedRoll Core/TriedRoll Core.csproj" />
 </Solution>

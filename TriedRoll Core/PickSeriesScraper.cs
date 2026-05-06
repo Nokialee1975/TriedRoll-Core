@@ -9,8 +9,17 @@ namespace TriedRoll_Core
     public class PickSeriesScraper : ISiteScraper
 
     {
+        public AppData _data { get; set; }
 
+        private CoreEngine _engine;
         public Action<string> LogHandler { get; set; }
+
+        // ★コンストラクタを追加
+        public PickSeriesScraper(AppData data, CoreEngine engine)
+        {
+            _data = data ?? throw new ArgumentNullException(nameof(data));
+            _engine = engine ?? throw new ArgumentNullException(nameof(engine));
+        }
         public async Task<BetSetting> ReadBetSettingAsync(IPage page)
         {
             var setting = new BetSetting();
@@ -59,22 +68,8 @@ namespace TriedRoll_Core
             return await page.Locator(".last-result").InnerTextAsync();
         }
 
-        public async Task<bool> ExecuteRollAsync(IPage page, decimal expectedBet, decimal expectedMult)
+        public async Task<bool> ExecuteRollAsync(IPage page)
         {
-            // 1. ブラウザの値を取得
-            string browserBetStr = await page.Locator("#bet_amount").InputValueAsync();
-            string browserMultiStr = await page.Locator("#multiplier").InputValueAsync();
-
-            // 2. 検証
-            if (decimal.TryParse(browserBetStr, out decimal bBet) &&
-                decimal.TryParse(browserMultiStr, out decimal bMulti))
-            {
-                // 許容誤差のチェック（プログラムの計算値とブラウザの入力値がズレていないか）
-                if (Math.Abs(bBet - expectedBet) > 0.00000001m || Math.Abs(bMulti - expectedMult) > 0.001m)
-                {
-                    return false; // 不一致なら実行しない
-                }
-            }
 
             // 3. クリック実行
             var rollButton = page.Locator("#roll_dice");
@@ -91,6 +86,7 @@ namespace TriedRoll_Core
             string profitText = await profitElement.GetAttributeAsync("value") ?? "0";
 
             decimal profit = decimal.TryParse(profitText, out var p) ? p : 0;
+
 
             return new BetResult
             {

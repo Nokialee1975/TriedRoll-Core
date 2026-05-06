@@ -1,51 +1,66 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.IO;
-using static TriedRoll_Core.Form1;
+﻿using static System.Runtime.InteropServices.JavaScript.JSType;
 
 namespace TriedRoll_Core
 {
     public class CoreEngine
     {
         private AppData _data;
-        private Dictionary<string, List<decimal>> _areaHistories = new Dictionary<string, List<decimal>>();
+      
         private readonly int[] _splits = { 2, 3, 5, 7, 11 };
         private readonly int[] _periods = { 11, 53, 311 };
+        public int CurrentDiv { get; set; } = 11; // デフォルト値を11に設定
 
         public CoreEngine(AppData data) => _data = data;
 
         // --- 1. 計算コアロジック ---
 
-        private double GetRoutineValue(List<double> seq, int div, int period)
-        {
-            if (seq.Count < period) return 0;
-            var sub = seq.Skip(seq.Count - period).ToList();
+        private List<decimal> vmalist = new List<decimal>();
 
-            int tv = 0;
-            for (int j = 1; j < sub.Count; j++)
+        string box1, box2, box3;
+
+        public decimal CalculateVariance(List<int> history, int period, int div)
+        {
+            // 1. period分＋差分を取るための「1」が足りなければ、安全に 0 を返す
+            if (history == null || history.Count <= period) return 0m;
+
+            // === Step 1: 理想値の定義 ===
+            var idealHits = new decimal[period];
+            for (int i = 0; i < period; i++)
             {
-                if (sub[j - 1] != sub[j]) tv++;
+                idealHits[i] = (i % div == 0) ? 1.0m : 0.0m;
             }
 
-            int count = sub.Count(val => val == 1.0);
-            double sign = (count >= (double)period / div) ? 1.0 : -1.0;
-            return tv * sign;
+            decimal realDifferentialSum = 0;
+            decimal idealDifferentialSum = 0;
+            decimal realSum = 0;
+            decimal idealSum = 0;
+
+            // 2. startIdx を計算 (history.Count が period+1 以上なら必ず 1 以上になる)
+            int startIdx = history.Count - period;
+
+            for (int i = startIdx; i < history.Count; i++)
+            {
+                // 3. realDifferentialSum の計算で必ず i-1 が存在することを保証
+                // startIdx が 1 以上なら、i-1 は 0 以上になるのでエラーになりません
+                realDifferentialSum += Math.Abs(history[i] - history[i - 1]);
+
+                int idealIdx = i - startIdx;
+                if (idealIdx > 0)
+                {
+                    idealDifferentialSum += Math.Abs(idealHits[idealIdx] - idealHits[idealIdx - 1]);
+                }
+
+                realSum += history[i];
+                idealSum += idealHits[idealIdx];
+            }
+
+            // === Step 3: 指数の算出 ===
+            decimal FrequencyIndex = idealDifferentialSum != 0 ? realDifferentialSum / idealDifferentialSum : (decimal)period;
+            decimal HitIndex = idealSum != 0 ? (realSum / idealSum) - 1m : 0m;
+
+            return FrequencyIndex * HitIndex;
         }
 
-        public decimal CalculateVariance(List<decimal> history, int period, int div)
-        {
-            if (history == null || history.Count < period) return 0m;
-
-            var idealSeq = Enumerable.Range(0, period).Select(i => (i % div == 0) ? 1.0 : 0.0).ToList();
-            double refVal = Math.Abs(GetRoutineValue(idealSeq, div, period));
-            if (refVal == 0) refVal = 1.0;
-
-            var currentRange = history.Select(d => (double)d).ToList();
-            double rawVal = GetRoutineValue(currentRange, div, period);
-
-            return (decimal)(rawVal / refVal);
-        }
 
         // --- 2. 解析・同期メイン処理 ---
 
@@ -54,19 +69,105 @@ namespace TriedRoll_Core
 
         // --- 2. 解析・同期メイン処理 ---
 
+        public string GetRankingText()
+        {
+            if (_data.MaxEHistory == null || _data.MaxEHistory.Count == 0) return "No Data";
+
+            // 履歴内のBaseKey（Idx11_10等）をグループ化して出現回数順に並べる
+            var ranking = _data.MaxEHistory
+                .GroupBy(k => k)
+                .OrderByDescending(g => g.Count())
+                .Take(10) // 上位10件
+                .Select((g, index) => $"{index + 1}. {g.Key} ({g.Count()}回)")
+                .ToList();
+
+            return string.Join(Environment.NewLine, ranking);
+        }
+
+        //移動平均用
+        private readonly Queue<decimal> _VPma5 = new Queue<decimal>();
+        private decimal _sum = 0;
+        private readonly int _windowSize = 5;
+        public decimal movingaverageVP(decimal newValue)
+        {
+            _VPma5.Enqueue(newValue);
+            _sum += newValue;
+
+            if (_VPma5.Count > _windowSize)
+            {
+                _sum -= _VPma5.Dequeue();
+            }
+
+            return _sum / _VPma5.Count;
+        }
+
         // 引数に GenerateVmaParams で作ったリストを受け取るように変更
         // --- 2. 解析・同期メイン処理 ---
 
         // 引数の順番を (リスト, 数値) に変更し、数値を double 型で受けるように修正
         // 引数を整理：現在のVP（計算済み）と最新の出目を受け取る
-        public EdgeAnalysisResult GetEdgeAnalysis(decimal currentTotalVp, decimal lastRollValue)
+        public EdgeAnalysisResult GetEdgeAnalysis(decimal lastRollValue)
         {
             var result = new EdgeAnalysisResult();
             var currentSignals = new List<SignalInfo>();
+            var VstrDic = new Dictionary<string, string>();
+            var vmaDic = new Dictionary<string, decimal>();
+
+            vmalist.Clear();
+             decimal currentTotalVp = 0m;
+
+            // 2. 全インデックス走査とVP計算
+            foreach (int div in _splits)
+            {
+                for (int i = 0; i < div; i++)
+                {
+                    string baseIdx = $"Idx{div}_{i}";
+                    if (!_data.AreaHistories.ContainsKey(baseIdx)) continue;
+
+                    foreach (int p in _periods)
+                    {
+                        decimal vma = CalculateVariance(_data.AreaHistories[baseIdx].ToList(), p, div);
+
+                        vmaDic[$"{baseIdx}_V{p}"] = vma; // 後でEdge/Risk計算の際に参照できるように辞書に保存
+
+                        string vStr = Fix1(vma);
+
+                        VstrDic[$"{baseIdx}_V{p}"] = vStr; // 後でEdge/Risk計算の際に参照できるように辞書に保存
+
+                        vmalist.Add(vma);
+                    }
+
+                }
+            }
+
+            // 1. 各要素を足して平均を算出
+            decimal average = vmalist.Any() ? vmalist.Average() : 0m;
+
+            // 2. 偏差の2乗（(x - 平均)^2）の合計を算出
+            decimal sumOfSquares = 0m;
+            foreach (var vma in vmalist)
+            {
+                decimal diff = vma - average;
+                sumOfSquares += diff * diff;
+            }
+
+            // 3. 分散（偏差平方和 / 要素数）を計算し、変数に格納
+            // Pythonの np.var (axis=0) と同じ「母分散」の計算です
+            currentTotalVp = vmalist.Count > 0
+                ? sumOfSquares / (decimal)vmalist.Count
+                : 0m;
+
+            // 4. 計算が終わったらリストをクリア（メモリ管理）
+            vmalist.Clear();
+
+            currentTotalVp = movingaverageVP(currentTotalVp); // ここで移動平均を取る
 
             string vpStr = Fix1(currentTotalVp);
+            _data.LastTotalVp = _data.CurrentTotalVp;
+            _data.CurrentTotalVp = currentTotalVp;
 
-            // 1. モメンタムの判定 (Python 144行目相当)
+
+            // 1. モメンタムの判定
             decimal momentum = CalculateMomentum(currentTotalVp);
             string suffix = "_MS";
             if (Math.Abs(momentum) >= 0.001m)
@@ -74,92 +175,229 @@ namespace TriedRoll_Core
                 suffix = momentum > 0 ? "_MP" : "_MM";
             }
 
-            // 2. 「同じ動き」にするため、全ての分割数と全インデックスを走査
+
+            _data.CurrentMomentumSuffixBefore = _data.CurrentMomentumSuffix; // 前回のモメンタム状態を保存
+            _data.CurrentMomentum = momentum; // 最新のモメンタム値を保存
+            _data.CurrentMomentumSuffix = suffix; // これで全体でモメンタムの状態を参照できるようになる
+
+            if (suffix == box1 && suffix == box2 && suffix == box3) suffix = suffix + "x";
+             box3 = box2;
+             box2 = box1;
+             box1 = _data.CurrentMomentumSuffix;
+
+            // 2. 全インデックス走査と辞書引き
             foreach (int div in _splits)
             {
                 for (int i = 0; i < div; i++)
                 {
                     string baseIdx = $"Idx{div}_{i}";
-
-                    // 履歴がないエリアはスキップ
-                    if (!_areaHistories.ContainsKey(baseIdx)) continue;
+                    if (!_data.AreaHistories.ContainsKey(baseIdx)) continue;
 
                     foreach (int p in _periods)
                     {
-                        // VMAを計算
-                        decimal vma = CalculateVariance(_areaHistories[baseIdx], p, div);
-                        string vStr = Fix1(vma);
-
-                        // Python 143行目と100%一致するキー文字列
-                        // 例: Idx11_0_V11_1.2_VP_15.2_MS
+                        decimal vma = vmaDic.ContainsKey($"{baseIdx}_V{p}") ? vmaDic[$"{baseIdx}_V{p}"] : 0m;
+                        string vStr = VstrDic.ContainsKey($"{baseIdx}_V{p}") ? VstrDic[$"{baseIdx}_V{p}"] : "0.0";
                         string lookupKey = $"{baseIdx}_V{p}_{vStr}_VP_{vpStr}{suffix}";
 
-                        // 3. 辞書から期待値(Edge)とリスク(Risk)を引く
-                        if (_data.EdgeLookup.TryGetValue(lookupKey, out double edgeVal))
+                        if (_data.EdgeLookup.TryGetValue(lookupKey, out decimal edgeVal))
                         {
-                            _data.RiskLookup.TryGetValue(lookupKey, out double riskVal);
+                            _data.RiskLookup.TryGetValue(lookupKey, out decimal riskVal);
+                            _data.CategoryLookup.TryGetValue(lookupKey, out string Cate);
+                            _data.MaxL3Lookup.TryGetValue(lookupKey, out int maxL3Val);
 
                             var info = new SignalInfo
                             {
                                 Key = lookupKey,
-                                Edge = (decimal)edgeVal,
-                                Risk = (decimal)riskVal,
+                                BaseKey = baseIdx,
+                                Edge = edgeVal,
+                                Risk = riskVal,
                                 Value = vma,
-                                Category = GetCategory(baseIdx) // 正確なHigh/Low判定
+                                Category = Cate,
+                                Sharpe = riskVal > 0 ? edgeVal / riskVal : 0m,
+                                MaxL3 = maxL3Val,
+                                Div = div,
+                                Cell = i,
+                                Span = p
                             };
 
                             currentSignals.Add(info);
-                            // UI用プロパティへ分配
-                            MapSignalToResult(result, info);
+
                         }
                     }
                 }
             }
 
-            // 前回VPを保存
-            _data.LastTotalVp = currentTotalVp;
 
-            // 4. 最善手の選定
-            var best = currentSignals.Where(s => s.Risk > 0)
-                                     .OrderByDescending(s => s.Edge / s.Risk)
-                                     .FirstOrDefault();
-            if (best != null)
+
+            // 3. 履歴（ベスト5）の蓄積：_data.MaxEHistory を使用
+            var top5 = currentSignals
+                .Where(s => s.Risk > 0)
+                .OrderByDescending(s => s.Edge / s.Risk)
+                .Take(5)
+                .ToList();
+
+            foreach (var s in top5)
             {
-                _data.ActiveBestKey = best.Key;
-                _data.Overall.High.Edge = best.Edge;
-                _data.Overall.High.Risk = best.Risk;
+                _data.MaxEHistory.Enqueue(s.BaseKey);
             }
 
-            SyncToAppData(result);
+            // RankingWindowSizeに基づいて古いデータを削除
+            while (_data.MaxEHistory.Count > AppGlobal.MaxHistoryCount)
+            {
+                _data.MaxEHistory.Dequeue();
+            }
+
+            // 4. Overall (High/Mid/Low) の更新
+            UpdateOverallData(currentSignals);
+            MapSignalToResult(currentSignals);
+
+            // 5. ステータス同期
+            _data.LastTotalVp = currentTotalVp;
+            if (top5.Count > 0)
+            {
+                _data.ActiveBestKey = top5[0].Key;
+            }
+
+
             return result;
         }
-        private void MapSignalToResult(EdgeAnalysisResult res, SignalInfo info)
+
+        private void UpdateOverallData(List<SignalInfo> currentSignals)
         {
-            // キー名に基づいて代表的なプロパティ（Idx11_10など）に流し込む
-            if (info.Key.StartsWith("Idx11_10")) { res.Idx11.High.Edge = info.Edge; res.Idx11.High.Risk = info.Risk; }
-            else if (info.Key.StartsWith("Idx11_0")) { res.Idx11.Low.Edge = info.Edge; res.Idx11.Low.Risk = info.Risk; }
-            else if (info.Key.StartsWith("Idx3_2")) { res.Idx3.High.Edge = info.Edge; res.Idx3.High.Risk = info.Risk; }
-            else if (info.Key.StartsWith("Idx3_0")) { res.Idx3.Low.Edge = info.Edge; res.Idx3.Low.Risk = info.Risk; }
-        }
+            var historyList = _data.MaxEHistory.ToList();
 
-        private void SyncToAppData(EdgeAnalysisResult res)
+            // 重み付き集計用の変数
+            decimal weightedEdgeH = 0m; decimal weightedRiskH = 0m; decimal totalWeightH = 0m;
+            decimal weightedEdgeM = 0m; decimal weightedRiskM = 0m; decimal totalWeightM = 0m;
+            decimal weightedEdgeL = 0m; decimal weightedRiskL = 0m; decimal totalWeightL = 0m;
+
+            int MaxL3_H = 0; int MaxL3_M = 0; int MaxL3_L = 0;
+
+            foreach (var c in currentSignals)
+            {
+                if (c.Category == null) continue;
+
+                // --- 1. Spanに基づいた重みの決定 ---
+                // 長期(311等) = 1.5, 中期 = 1.25, 短期 = 1.0
+                decimal weight = 1.0m;
+                if (c.Span >= 300) weight = 1.5m;      // 長期
+                else if (c.Span >= 100) weight = 1.25m; // 中期
+                else weight = 1.0m;                    // 短期
+
+                // カテゴリ判定 (共通化)
+                string categoryName = c.Category.Replace("系", "");
+
+                // 共通の補正値
+                decimal adjustedMaxL3 = c.MaxL3;
+
+                // --- 2. 各カテゴリへの加算（値 × 重み） ---
+                if (categoryName == "High")
+                {
+                    weightedEdgeH += c.Edge * weight;
+                    weightedRiskH += c.Risk * weight;
+                    totalWeightH += weight;
+                    if (MaxL3_H < adjustedMaxL3) MaxL3_H = (int)adjustedMaxL3;
+                }
+                else if (categoryName == "Mid")
+                {
+                    weightedEdgeM += c.Edge * weight;
+                    weightedRiskM += c.Risk * weight;
+                    totalWeightM += weight;
+                    if (MaxL3_M < adjustedMaxL3) MaxL3_M = (int)adjustedMaxL3;
+                }
+                else if (categoryName == "Low")
+                {
+                    weightedEdgeL += c.Edge * weight;
+                    weightedRiskL += c.Risk * weight;
+                    totalWeightL += weight;
+                    if (MaxL3_L < adjustedMaxL3) MaxL3_L = (int)adjustedMaxL3;
+                }
+            }
+
+            // --- 3. 重み付き平均の適用 ---
+            // 単純な個数(intH)ではなく、重みの総計(totalWeightH)で割る
+            if (totalWeightH > 0)
+                _data.Overall.High.Update(weightedEdgeH / totalWeightH, weightedRiskH / totalWeightH, MaxL3_H);
+
+            if (totalWeightM > 0)
+                _data.Overall.Mid.Update(weightedEdgeM / totalWeightM, weightedRiskM / totalWeightM, MaxL3_M);
+
+            if (totalWeightL > 0)
+                _data.Overall.Low.Update(weightedEdgeL / totalWeightL, weightedRiskL / totalWeightL, MaxL3_L);
+        }
+        private void MapSignalToResult(List<SignalInfo> currentSignals)
         {
-            // UIが参照している _data の各項目を更新
-            _data.Idx11.High.Edge = res.Idx11.High.Edge;
-            _data.Idx11.High.Risk = res.Idx11.High.Risk;
+            // --- 1. IndexGroup マッピング ---
+            var divGroups = new Dictionary<int, IndexGroup>
+    {
+        { 2, _data.Idx2 }, { 3, _data.Idx3 }, { 5, _data.Idx5 },
+        { 7, _data.Idx7 }, { 11, _data.Idx11 }
+    };
 
-            _data.Idx11.Low.Edge = res.Idx11.Low.Edge;
-            _data.Idx11.Low.Risk = res.Idx11.Low.Risk;
+            // --- 2. High/Low 集計用（Cntの代わりにWeightSumを保持） ---
+            // (highWE, highWR, lowWE, lowWR, highMax3L, lowMax3L, highWSum, lowWSum)
+            var stats = new Dictionary<int, (decimal hE, decimal hR, decimal lE, decimal lR, int hMax, int lMax, decimal hWSum, decimal lWSum)>();
+            foreach (var div in divGroups.Keys)
+            {
+                stats[div] = (0m, 0m, 0m, 0m, 0, 0, 0m, 0m);
+            }
 
-            _data.Idx3.High.Edge = res.Idx3.High.Edge;
-            _data.Idx3.High.Risk = res.Idx3.High.Risk;
+            // --- 3. Signal処理 ---
+            foreach (var info in currentSignals)
+            {
+                if (!divGroups.TryGetValue(info.Div, out var targetGroup))
+                    continue;
 
-            _data.Idx3.Low.Edge = res.Idx3.Low.Edge;
-            _data.Idx3.Low.Risk = res.Idx3.Low.Risk;
+                if (info.Div == 0) continue;
+
+                // --- 重みの決定 ---
+                decimal weight = 1.0m;
+                if (info.Span >= 300) weight = 1.5m;
+                else if (info.Span >= 100) weight = 1.25m;
+
+                decimal adjustedMaxL3 = info.MaxL3;
+
+                // A. 全セルの動的更新 (各セル単位でも重みを考慮したい場合は、ここも調整)
+                if (targetGroup.CellDetails.TryGetValue(info.Cell, out var cell))
+                {
+                    cell.Update(info.Edge, info.Risk, (int)adjustedMaxL3, info.Sharpe);
+                }
+
+                // B. High/Low 集計 (加重加算)
+                var s = stats[info.Div];
+
+                if (info.Cell == 0) // Lowセル
+                {
+                    s.lE += info.Edge * weight;
+                    s.lR += info.Risk * weight;
+                    s.lMax = Math.Max(s.lMax, (int)adjustedMaxL3);
+                    s.lWSum += weight;
+                }
+                else if (info.Cell == info.Div - 1) // Highセル
+                {
+                    s.hE += info.Edge * weight;
+                    s.hR += info.Risk * weight;
+                    s.hMax = Math.Max(s.hMax, (int)adjustedMaxL3);
+                    s.hWSum += weight;
+                }
+
+                stats[info.Div] = s;
+            }
+
+            // --- 4. High/Low の加重平均値を適用 ---
+            foreach (var div in divGroups.Keys)
+            {
+                var s = stats[div];
+                var group = divGroups[div];
+
+                if (s.lWSum > 0)
+                    group.Low.Update(s.lE / s.lWSum, s.lR / s.lWSum, s.lMax);
+
+                if (s.hWSum > 0)
+                    group.High.Update(s.hE / s.hWSum, s.hR / s.hWSum, s.hMax);
+            }
+
         }
-
-        // --- 4. 統計・更新メソッド群 ---
-
         public void UpdateStatistics(BetResult res)
         {
             _data.TrialCount++;
@@ -170,28 +408,85 @@ namespace TriedRoll_Core
                 if (_data.Balance > _data.HighWaterMark)
                 {
                     _data.HighWaterMark = _data.Balance;
-                    _data.Overall.Drawdown = 0; _data.Idx11.Drawdown = 0; _data.Idx3.Drawdown = 0;
+                    _data.BestCellScore= (int)(_data.BestCellScore * 0.5m); // ベストスコアを50%減算して更新
+                                                // _data.Overall.Drawdown = 0; _data.Idx11.Drawdown = 0; _data.Idx3.Drawdown = 0;
                 }
                 UpdateWinModeStats(res.Profit);
+
+                _data.StreakWin++;
+                _data.StreakLose = 0;
+
+                _data.WLcount ++;
             }
             else
             {
                 UpdateLossModeStats(res.Profit);
+
+                _data.StreakWin = 0;
+                _data.StreakLose++;
+
+                _data.WLcount--;
+        
+                
             }
 
-            // マイナスガード
-            _data.Overall.Drawdown = Math.Max(0, _data.Overall.Drawdown);
-            _data.Idx11.Drawdown = Math.Max(0, _data.Idx11.Drawdown);
+
         }
+
+        public void UpdateAreaHistories(decimal resultValue)
+        {
+            // Rawデータの履歴も必要ならここに追加（任意）
+            // RawValueHistory.Add(resultValue);
+
+            foreach (int div in _splits)
+            {
+                int currentIdx = GetSegmentIndex(resultValue, div);
+
+                for (int i = 0; i < div; i++)
+                {
+                    string key = $"Idx{div}_{i}";
+
+                    // 1. 履歴リストの初期化と追加
+                    if (!_data.AreaHistories.ContainsKey(key)) _data.AreaHistories[key] = new List<int>();
+
+                    bool isHit = (currentIdx == i);
+                    _data.AreaHistories[key].Add(isHit ? 1 : 0);
+
+                    // 履歴の件数制限（400件）
+                    if (_data.AreaHistories[key].Count > 400) _data.AreaHistories[key].RemoveAt(0);
+
+                    // 2. ハマリカウントの更新（ここが追加ポイント）
+                    if (!_data.CurrentHamariCounts.ContainsKey(key)) _data.CurrentHamariCounts[key] = 0;
+
+                    if (isHit)
+                    {
+                        // 当たり：ハマリをリセット
+                        _data.CurrentHamariCounts[key] = 0;
+                    }
+                    else
+                    {
+                        // ハズレ：ハマリを増やす
+                        _data.CurrentHamariCounts[key]++;
+                    }
+
+                    // 3. 追い込み判定（デバッグやフラグ立てに利用）
+                    // LogIfDeepHamari(key, CurrentHamariCounts[key], div);
+                }
+            }
+        }
+
 
         private void UpdateWinModeStats(decimal profit)
         {
             switch (_data.Mode)
             {
-                case 0: _data.Overall.Drawdown -= profit; if (_data.Overall.Drawdown <= 0) _data.Overall.Hamari = 1; break;
-                case 1: _data.Idx11.Drawdown -= profit; if (_data.Idx11.Drawdown <= 0) _data.Idx11.Hamari = 1; break;
-                case 2: _data.Idx3.Drawdown -= profit; if (_data.Idx3.Drawdown <= 0) _data.Idx3.Hamari = 1; break;
+                case 0: _data.Overall.Drawdown -= profit; _data.Overall.Hamari -= 1; if (_data.Overall.Hamari < 1) _data.Overall.Hamari = 1; break;
+                case 1: _data.Idx11.Drawdown -= profit; _data.Idx11.Hamari -= 1; if (_data.Idx11.Hamari < 1) _data.Idx11.Hamari = 1; break;
+                case 2: _data.Idx3.Drawdown -= profit; _data.Idx3.Hamari -= 1; if (_data.Idx3.Hamari < 1) _data.Idx3.Hamari = 1; break;
+                case 3: _data.Idx2.Drawdown -= profit; _data.Idx2.Hamari -= 1; if (_data.Idx2.Hamari < 1) _data.Idx2.Hamari = 1; break;
             }
+
+            if (_data.CurrentDrawdown <= 0) _data.Idx2.Hamari = 1; _data.Idx3.Hamari = 1; _data.Idx11.Hamari = 1; _data.Overall.Hamari = 1;
         }
 
         private void UpdateLossModeStats(decimal profit)
@@ -201,6 +496,7 @@ namespace TriedRoll_Core
                 case 0: _data.Overall.Hamari++; _data.Overall.Drawdown -= profit; break;
                 case 1: _data.Idx11.Hamari++; _data.Idx11.Drawdown -= profit; break;
                 case 2: _data.Idx3.Hamari++; _data.Idx3.Drawdown -= profit; break;
+                case 3: _data.Idx2.Hamari++; _data.Idx2.Drawdown -= profit; break;
             }
         }
 
@@ -219,41 +515,41 @@ namespace TriedRoll_Core
         // --- 6. 外部ファイル出力（CSV） ---
 
         // 第3引数を bool から List<string> に変更
-        public void AppendAdvancedCsv(BetSetting setting, BetResult res, List<string> signals)
+        public void AppendAdvancedCsv(BetSetting s, BetResult r, List<string> signals)
         {
             try
             {
-                string bestKey = setting?.Key ?? "NoKey";
-                decimal resultValue = res?.ResultValue ?? 0m;
-                bool isWin = res?.isWin ?? false; // 勝敗は res オブジェクトから取得
+                string filePath = _data.SelectedLogFileName;
 
-                // リスト内のシグナルをパイプ「|」記号などで連結して1つのセルに収める
-                string signalData = (signals != null) ? string.Join("|", signals) : "";
 
-                string dirPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Logs");
-                if (!Directory.Exists(dirPath)) Directory.CreateDirectory(dirPath);
+                string fileDir = @"C:\TriedRoll_log";
 
-                string filePath = Path.Combine(dirPath, $"TradeHistory_{DateTime.Now:yyyyMMdd}.csv");
-                bool isNewFile = !File.Exists(filePath);
+                string dirPath = Path.Combine(fileDir, filePath);
 
-                using (var sw = new StreamWriter(filePath, true, System.Text.Encoding.UTF8))
+                bool isNewFile = !File.Exists(dirPath);
+
+                using (var sw = new StreamWriter(dirPath, true, System.Text.Encoding.UTF8))
                 {
                     if (isNewFile)
                     {
                         // ヘッダーに Signals を追加
-                        sw.WriteLine("Timestamp,BestKey,ResultValue,IsWin,Balance,Momentum,TotalVP,Signals");
+                        sw.WriteLine("TrialCount,Timestamp,Balance,WinMode,Multiplier,RollTarget,BetAmount,ResultValue,Status,Zone2,Zone3,Zone5");
                     }
 
                     string timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
                     string line = string.Join(",",
-                        timestamp,
-                        bestKey,
-                        resultValue,
-                        isWin ? "WIN" : "LOSE",
-                        _data.Balance,
-                        _data.CurrentMomentum,
-                        CalculateTotalVarianceP(resultValue).ToString("F2"),
-                        $"\"{signalData}\"" // CSVが崩れないようダブルクォーテーションで囲む
+                         _data.TrialCount,                 // エンジン側でカウントアップされたNo
+                         s.CreatedAt.ToString("HH:mm:ss"), // 実行時刻
+                         s.Balance.ToString("F8"),         // 残高（8桁）
+                         s.WinMode,                        // Over / Under
+                         s.Multiplier.ToString("F2"),      // 倍率
+                         s.RollTarget.ToString("F2"),      // ターゲット（境界線）
+                         s.BetAmount.ToString("F8"),       // ベット額
+                         r.ResultValue.ToString("F2"),     // 出目（実際の結果）
+                         r.isWin ? "WIN" : "LOSS",         // 勝敗
+                         r.Zone2,                          // 2分割表示
+                         r.Zone3,                          // 3分割表示
+                         r.Zone5                           // 5分割表示
                     );
 
                     sw.WriteLine(line);
@@ -264,20 +560,7 @@ namespace TriedRoll_Core
                 Console.WriteLine($"CSV出力エラー: {ex.Message}");
             }
         }
-        public void UpdateAreaHistories(decimal resultValue)
-        {
-            foreach (int div in _splits)
-            {
-                int currentIdx = GetSegmentIndex(resultValue, div);
-                for (int i = 0; i < div; i++)
-                {
-                    string key = $"Idx{div}_{i}";
-                    if (!_areaHistories.ContainsKey(key)) _areaHistories[key] = new List<decimal>();
-                    _areaHistories[key].Add(currentIdx == i ? 1.0m : 0.0m);
-                    if (_areaHistories[key].Count > 400) _areaHistories[key].RemoveAt(0);
-                }
-            }
-        }
+
 
         public int GetSegmentIndex(decimal value, int division)
         {
@@ -286,16 +569,23 @@ namespace TriedRoll_Core
             return Math.Min(idx, division - 1);
         }
 
-        public decimal CalculateTotalVarianceP(decimal roll)
+        public decimal CalculateVmaVariance(List<decimal> vmaList)
         {
-            decimal vps = 0m;
-            foreach (int div in _splits)
+            if (vmaList == null || vmaList.Count == 0) return 0m;
+
+            // 1. 平均を求める
+            decimal average = vmaList.Average();
+
+            // 2. 偏差の2乗（(x - 平均)^2）を合計する
+            decimal sumOfSquares = 0m;
+            foreach (var vma in vmaList)
             {
-                // (roll // (100/div)) / div を再現
-                decimal step1 = roll / (100m / div);
-                vps += Math.Floor(step1) / (decimal)div;
+                decimal diff = vma - average;
+                sumOfSquares += diff * diff;
             }
-            return vps;
+
+            // 3. 分散（偏差平方和 / 要素数）を返す
+            return sumOfSquares / (decimal)vmaList.Count;
         }
         private string GetCategory(string idxName)
         {
@@ -325,12 +615,10 @@ namespace TriedRoll_Core
             // 1. 勝敗統計、ドローダウン、ハマリ回数の更新
             UpdateStatistics(res);
 
-            // 2. 残高の反映
-            _data.Balance += res.Profit;
+
 
             // 3. CSVへの記録
             // AppendAdvancedCsv も第3引数が List<string> なのでそのまま渡せる
-            AppendAdvancedCsv(setting, res, signals);
 
             // 4. ハイウォーターマークの更新
             if (_data.Balance > _data.HighWaterMark)
@@ -411,5 +699,184 @@ namespace TriedRoll_Core
             public int Period { get; set; }
             public string Key { get; set; }
         }
-    }
-}
+
+        public (decimal Lower, decimal Upper) GetCellRange(int div, int cellIndex)
+        {
+            // 1セルの幅を計算 (例: Div=3 なら 33.333... )
+            if (div == 0) return (0, 50);
+
+            decimal step = 100m / div;
+
+            // 下限：セルの開始位置
+            decimal lower = cellIndex * step;
+
+            // 上限：次のセルの開始位置
+            decimal upper = (cellIndex + 1) * step;
+
+            // 最後のセルの場合、計算誤差で 99.999... になるのを防ぐため 100 に丸める処理
+            if (cellIndex == div - 1)
+            {
+                upper = 100m;
+            }
+
+            return (lower, upper);
+
+        }
+
+        public static void CleanAndReorderLog(string filePath)
+        {
+            if (!File.Exists(filePath)) return;
+
+            string tempPath = filePath + ".tmp";
+
+            try
+            {
+                using (var reader = new StreamReader(filePath))
+                using (var writer = new StreamWriter(tempPath))
+                {
+                    string header = reader.ReadLine();
+                    if (header == null) return;
+                    writer.WriteLine(header);
+
+                    string lastBalance = "";
+                    string lastResultValue = "";
+                    int newTrialCount = 1;
+
+                    string line;
+                    while ((line = reader.ReadLine()) != null)
+                    {
+                        if (string.IsNullOrWhiteSpace(line)) continue;
+
+                        var cols = line.Split(',');
+                        if (cols.Length < 8) continue;
+
+                        string currentBalance = cols[2].Trim();
+                        string currentResultValue = cols[7].Trim();
+
+                        if (currentBalance == lastBalance && currentResultValue == lastResultValue)
+                        {
+                            continue;
+                        }
+
+                        cols[0] = newTrialCount.ToString();
+                        writer.WriteLine(string.Join(",", cols));
+
+                        lastBalance = currentBalance;
+                        lastResultValue = currentResultValue;
+                        newTrialCount++;
+                    }
+                }
+
+                File.Delete(filePath);
+                File.Move(tempPath, filePath);
+               
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"エラー発生: {ex.Message}");
+                if (File.Exists(tempPath)) File.Delete(tempPath);
+            }
+        } // CleanAndReorderLogの終わり
+
+        public BestCellResult GetBestCellAnalysis(int? div = null)
+        {
+            var allEvaluations = new List<CellEvaluation>();
+
+            bool isLockMode = false;
+
+            // --- 追加：ターゲット固定ロジック ---
+            // 30で割り切れない、かつ既にベストが設定されている場合は「固定モード」
+            if (_data.Bestdiv != 0)
+            {
+                //isLockMode = (_data.BestCellScore > _data.BestCellScoreBefore - 50);
+            }
+
+            List<int> targetDivs;
+            if (isLockMode)
+            {
+                // 固定モード：現在選択中のDivのみを対象にする
+                targetDivs = new List<int> { _data.Bestdiv };
+            }
+            else
+            {
+
+                targetDivs = new List<int> {2,3,5,7,11};
+
+            }
+
+            foreach (int d in targetDivs)
+            {
+                var stats = _data.GetIndexGroupByIndex(d);
+                if (stats == null || stats.CellDetails == null) continue;
+
+                for (int i = 0; i < d; i++)
+                {
+                    // 固定モードの時は、保存されているCellIndex以外はスキップ
+                    if (isLockMode && i != _data.BestCell) continue;
+
+                    if (!stats.CellDetails.ContainsKey(i)) continue;
+
+                    var cellData = stats.CellDetails[i];
+                    string key = $"Idx{d}_{i}";
+
+                    int currentHamari = 0;
+                    if (_data.CurrentHamariCounts.ContainsKey(key))
+                    {
+                        currentHamari = _data.CurrentHamariCounts[key];
+                    }
+
+                    decimal max3L = cellData.MaxL3;
+                    if (max3L <= 0) continue;
+
+                    decimal hamariRate = (decimal)currentHamari / max3L;
+                    decimal baseScore = cellData.Sharpe *50m - currentHamari*3m;
+                    decimal hamariBonus = hamariRate * hamariRate * 100m;
+                    decimal totalScore = baseScore + hamariBonus;
+
+                    bool isSafe = _data.Balance / (max3L + 1m) > _data.Balance * 0.03m;
+
+                    if (cellData.Sharpe > 0 && isSafe)
+                    {
+                        allEvaluations.Add(new CellEvaluation
+                        {
+                            Div = d,
+                            CellIndex = i,
+                            Sharpe = cellData.Sharpe,
+                            Max3L = max3L,
+                            Score = totalScore,
+                            HamariBonus = hamariBonus
+                        });
+                    }
+                }
+            }
+
+            var sorted = allEvaluations.OrderByDescending(x => x.Score).ToList();
+            
+            var result = new BestCellResult();
+
+            if (_data.BestCellScore < sorted[0].Score)
+            {
+
+                if (sorted.Count > 0)
+                {
+                    result.Best = sorted[0];
+                    // 更新モードの時だけ、現在のターゲットを保存する（Analyzeメソッド側でSetBestしているなら不要
+                    _data.BestCellScore = (int)result.Best.Score;
+
+                    if (!isLockMode)
+                    {
+                        // ここで _data.Bestdiv = result.Best.Div 等をセットするか、
+                        // 呼び出し元の Analyze で SetBest(result) を実行してください
+                    }
+                }
+
+                if (sorted.Count > 1)
+                {
+                    result.RunnerUp = sorted[1];
+                }
+            }
+            _data.BestCellScoreBefore = (int)sorted[0].Score;
+            return result;
+        }
+    } // CoreEngineクラスの終わり
+} // TriedRoll_Coreネームスペースの終わり
